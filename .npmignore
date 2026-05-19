@@ -1,0 +1,19 @@
+# Development files
+tests/
+examples/
+*.test.js
+rollup.config.js
+.npmignore
+
+# Source maps (optional — keep for debugging)
+# dist/*.map
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Node
+node_modules/

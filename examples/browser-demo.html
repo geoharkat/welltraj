@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>welltraj — Browser Demo</title>
+
+  <!-- Plotly CDN (peer dep for viz) -->
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+
+  <!-- welltraj UMD bundle -->
+  <script src="../dist/welltraj.umd.js"></script>
+
+  <style>
+    :root {
+      --bg:       #0d1117;
+      --panel:    #161b22;
+      --border:   #30363d;
+      --accent:   #1f6feb;
+      --accent2:  #238636;
+      --text:     #e6edf3;
+      --muted:    #8b949e;
+      --warn:     #d29922;
+      --danger:   #f85149;
+      --success:  #3fb950;
+      --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-size: 14px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ── Header ── */
+    header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    header h1 { font-size: 18px; font-weight: 600; color: var(--text); }
+    header .badge {
+      font-size: 11px;
+      background: var(--accent);
+      color: #fff;
+      padding: 2px 7px;
+      border-radius: 12px;
+    }
+    header .sub { font-size: 12px; color: var(--muted); margin-left: auto; }
+
+    /* ── Main layout ── */
+    .main {
+      display: flex;
+      flex: 1;
+      overflow: hidden;
+      min-height: 0;
+    }
+
+    /* ── Sidebar ── */
+    .sidebar {
+      width: 300px;
+      min-width: 300px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+    }
+
+    .sidebar-section {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sidebar-section h2 {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    .field { margin-bottom: 10px; }
+    .field label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .field input, .field select, .field textarea {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text);
+      padding: 6px 10px;
+      font-size: 13px;
+      font-family: var(--font-mono);
+      transition: border-color .15s;
+    }
+    .field input:focus, .field select:focus, .field textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    .field textarea { resize: vertical; font-size: 12px; }
+
+    .field-row { display: flex; gap: 8px; }
+    .field-row .field { flex: 1; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: 6px;
+      border: none;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: opacity .15s, background .15s;
+    }
+    .btn:hover { opacity: .85; }
+    .btn-primary  { background: var(--accent);  color: #fff; width: 100%; }
+    .btn-success  { background: var(--accent2); color: #fff; width: 100%; }
+    .btn-ghost    { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+    .btn-sm       { padding: 4px 10px; font-size: 12px; }
+
+    .mode-tabs {
+      display: flex;
+      gap: 4px;
+      margin-bottom: 12px;
+    }
+    .mode-tab {
+      flex: 1;
+      padding: 5px 0;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      cursor: pointer;
+      transition: all .15s;
+    }
+    .mode-tab.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .panel-toggle { display: none; }
+    .panel-toggle.active { display: block; }
+
+    /* ── Stats bar ── */
+    .stats-bar {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 1px;
+      background: var(--border);
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .stat-cell {
+      background: var(--panel);
+      padding: 10px 14px;
+      text-align: center;
+    }
+    .stat-cell .val {
+      font-size: 16px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      color: var(--text);
+    }
+    .stat-cell .lbl {
+      font-size: 10px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: .05em;
+      margin-top: 2px;
+    }
+    .stat-cell.warn .val  { color: var(--warn); }
+    .stat-cell.good .val  { color: var(--success); }
+
+    /* ── Content area ── */
+    .content {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-width: 0;
+    }
+
+    /* ── Chart tabs ── */
+    .chart-tabs {
+      display: flex;
+      gap: 0;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 0 16px;
+      flex-shrink: 0;
+    }
+    .chart-tab {
+      padding: 10px 16px;
+      font-size: 13px;
+      color: var(--muted);
+      border: none;
+      background: none;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      transition: color .15s, border-color .15s;
+    }
+    .chart-tab:hover { color: var(--text); }
+    .chart-tab.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    /* ── Chart panes ── */
+    .chart-area {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      min-height: 0;
+    }
+    .chart-pane {
+      position: absolute;
+      inset: 0;
+      display: none;
+    }
+    .chart-pane.active { display: block; }
+
+    /* ── Survey table pane ── */
+    .table-pane {
+      overflow: auto;
+      height: 100%;
+      padding: 12px;
+    }
+    table.survey-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+    table.survey-table th {
+      position: sticky;
+      top: 0;
+      background: var(--panel);
+      color: var(--muted);
+      text-align: right;
+      padding: 6px 10px;
+      font-weight: 600;
+      border-bottom: 1px solid var(--border);
+      z-index: 1;
+    }
+    table.survey-table td {
+      padding: 4px 10px;
+      text-align: right;
+      border-bottom: 1px solid #1c2128;
+      color: var(--text);
+    }
+    table.survey-table tr:hover td { background: #1c2128; }
+    table.survey-table .hi { color: var(--warn); }
+
+    /* ── Violations ── */
+    .violations {
+      padding: 10px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      min-height: 0;
+      flex-shrink: 0;
+    }
+    .violations.empty { display: none; }
+    .viol-chip {
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 10px;
+      font-family: var(--font-mono);
+    }
+    .viol-chip.error   { background: #3d1e1e; color: var(--danger); border: 1px solid #6b2020; }
+    .viol-chip.warning { background: #3d2e0a; color: var(--warn);   border: 1px solid #6b5010; }
+
+    /* ── Status bar ── */
+    .status-bar {
+      padding: 5px 14px;
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      display: flex;
+      gap: 16px;
+    }
+    .status-bar span { font-family: var(--font-mono); }
+    .status-bar .ok { color: var(--success); }
+    .status-bar .bad { color: var(--danger); }
+
+    /* ── Plotly overrides ── */
+    .js-plotly-plot .plotly .main-svg { border-radius: 0; }
+
+    /* ── Responsive ── */
+    @media (max-width: 820px) {
+      .sidebar { width: 100%; min-width: unset; border-right: none; border-bottom: 1px solid var(--border); max-height: 40vh; }
+      .main { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+
+<!-- ── Header ─────────────────────────────────────────────── -->
+<header>
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#1f6feb" stroke-width="2.2" stroke-linecap="round">
+    <path d="M12 2v8M12 10 6 20M12 10l6 10M6 20h12"/>
+  </svg>
+  <h1>welltraj</h1>
+  <span class="badge">v1.0.0</span>
+  <span class="sub">Well Trajectory Design &amp; Analysis</span>
+</header>
+
+<!-- ── Main ───────────────────────────────────────────────── -->
+<div class="main">
+
+  <!-- ── Sidebar ─────────────────────────────────────────── -->
+  <aside class="sidebar">
+
+    <!-- Well info -->
+    <div class="sidebar-section">
+      <h2>Well</h2>
+      <div class="field">
+        <label>Well name</label>
+        <input id="wellName" type="text" value="DEMO-01">
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label>VS Azimuth (°)</label>
+          <input id="vsAzimuth" type="number" value="45" step="1">
+        </div>
+        <div class="field">
+          <label>Drilling Azi (°)</label>
+          <input id="azimuth" type="number" value="45" step="1">
+        </div>
+      </div>
+    </div>
+
+    <!-- Build mode -->
+    <div class="sidebar-section">
+      <h2>Design mode</h2>
+      <div class="mode-tabs">
+        <button class="mode-tab active" id="tabDesign"  onclick="setMode('design')">Target</button>
+        <button class="mode-tab"        id="tabSegment" onclick="setMode('segment')">Segments</button>
+        <button class="mode-tab"        id="tabCSV"     onclick="setMode('csv')">CSV</button>
+      </div>
+
+      <!-- Target mode -->
+      <div id="panelDesign" class="panel-toggle active">
+        <div class="field-row">
+          <div class="field">
+            <label>KOP (m)</label>
+            <input id="kop" type="number" value="500" step="50">
+          </div>
+          <div class="field">
+            <label>Build rate (°/30m)</label>
+            <input id="buildRate" type="number" value="3" step="0.5">
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>Target TVD (m)</label>
+            <input id="targetTVD" type="number" value="3200" step="50">
+          </div>
+          <div class="field">
+            <label>Target VS (m)</label>
+            <input id="targetVS" type="number" value="1800" step="50">
+          </div>
+        </div>
+        <div class="field">
+          <label>MD step (m)</label>
+          <input id="mdStep" type="number" value="30" step="10">
+        </div>
+      </div>
+
+      <!-- Segment builder mode -->
+      <div id="panelSegment" class="panel-toggle">
+        <div class="field">
+          <label>Segments (JSON array)</label>
+          <textarea id="segmentJSON" rows="9" spellcheck="false">[
+  { "type": "vertical", "length": 500 },
+  { "type": "build",    "targetInc": 90, "buildRate": 3 },
+  { "type": "hold",     "length": 1500 }
+]</textarea>
+        </div>
+      </div>
+
+      <!-- CSV paste mode -->
+      <div id="panelCSV" class="panel-toggle">
+        <div class="field">
+          <label>Paste CSV (MD, INC, AZI columns)</label>
+          <textarea id="csvInput" rows="9" spellcheck="false">MD,INC,AZI
+0,0,45
+500,0,45
+800,30,45
+1200,60,47
+1600,80,47
+2000,90,47
+2400,90,47
+3000,90,47</textarea>
+        </div>
+      </div>
+    </div>
+
+    <!-- Constraints -->
+    <div class="sidebar-section">
+      <h2>Constraints</h2>
+      <div class="field-row">
+        <div class="field">
+          <label>Max DLS (°/30m)</label>
+          <input id="maxDLS" type="number" value="5" step="0.5">
+        </div>
+        <div class="field">
+          <label>Max Inc (°)</label>
+          <input id="maxInc" type="number" value="92" step="1">
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label>Max MD (m)</label>
+          <input id="maxMD" type="number" value="6000" step="100">
+        </div>
+        <div class="field">
+          <label>Tolerance (m)</label>
+          <input id="tolerance" type="number" value="20" step="5">
+        </div>
+      </div>
+    </div>
+
+    <!-- Actions -->
+    <div class="sidebar-section">
+      <button class="btn btn-primary" onclick="runDesign()" style="margin-bottom:8px">
+        ▶ Compute Trajectory
+      </button>
+      <button class="btn btn-success" onclick="exportCSV()" style="margin-bottom:8px">
+        ⬇ Export CSV
+      </button>
+      <div style="display:flex;gap:6px">
+        <button class="btn btn-ghost btn-sm" style="flex:1" onclick="loadExample('jProfile')">J-profile</button>
+        <button class="btn btn-ghost btn-sm" style="flex:1" onclick="loadExample('sProfile')">S-profile</button>
+        <button class="btn btn-ghost btn-sm" style="flex:1" onclick="loadExample('vertical')">Vertical</button>
+      </div>
+    </div>
+
+  </aside>
+
+  <!-- ── Content ──────────────────────────────────────────── -->
+  <div class="content">
+
+    <!-- Constraint violations -->
+    <div class="violations" id="violations"></div>
+
+    <!-- Chart tabs -->
+    <div class="chart-tabs">
+      <button class="chart-tab active" onclick="showTab('tab3d')">3D View</button>
+      <button class="chart-tab"       onclick="showTab('tabVS')">Vertical Section</button>
+      <button class="chart-tab"       onclick="showTab('tabPlan')">Plan View</button>
+      <button class="chart-tab"       onclick="showTab('tabDLS')">DLS Profile</button>
+      <button class="chart-tab"       onclick="showTab('tabTable')">Survey Table</button>
+    </div>
+
+    <!-- Chart panes -->
+    <div class="chart-area">
+      <div class="chart-pane active" id="tab3d">
+        <div id="plot3d" style="width:100%;height:100%"></div>
+      </div>
+      <div class="chart-pane" id="tabVS">
+        <div id="plotVS" style="width:100%;height:100%"></div>
+      </div>
+      <div class="chart-pane" id="tabPlan">
+        <div id="plotPlan" style="width:100%;height:100%"></div>
+      </div>
+      <div class="chart-pane" id="tabDLS">
+        <div id="plotDLS" style="width:100%;height:100%"></div>
+      </div>
+      <div class="chart-pane table-pane" id="tabTable">
+        <table class="survey-table" id="surveyTable">
+          <thead>
+            <tr>
+              <th>MD</th><th>INC°</th><th>AZI°</th>
+              <th>TVD</th><th>North</th><th>East</th>
+              <th>VS</th><th>DLS</th><th>Closure</th>
+            </tr>
+          </thead>
+          <tbody id="surveyTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Stats bar -->
+    <div class="stats-bar">
+      <div class="stat-cell">
+        <div class="val" id="statMD">—</div>
+        <div class="lbl">Total MD (m)</div>
+      </div>
+      <div class="stat-cell">
+        <div class="val" id="statTVD">—</div>
+        <div class="lbl">TD TVD (m)</div>
+      </div>
+      <div class="stat-cell" id="statDLSCell">
+        <div class="val" id="statMaxDLS">—</div>
+        <div class="lbl">Max DLS (°/30m)</div>
+      </div>
+      <div class="stat-cell">
+        <div class="val" id="statVS">—</div>
+        <div class="lbl">End VS (m)</div>
+      </div>
+    </div>
+
+    <!-- Status bar -->
+    <div class="status-bar">
+      <span id="statusText">Ready — hit "Compute Trajectory" to start.</span>
+      <span id="statusStations"></span>
+    </div>
+
+  </div>
+</div>
+
+<script>
+/* ── Globals ──────────────────────────────────────────────────────────── */
+const WT = WellTraj;  // UMD global exposed by welltraj.umd.js
+let currentSurvey = null;
+let currentMode   = 'design';
+let activePlotTab = 'tab3d';
+
+/* ── Mode toggling ─────────────────────────────────────────────────────── */
+function setMode(m) {
+  currentMode = m;
+  ['design','segment','csv'].forEach(id => {
+    document.getElementById('tab'    + id[0].toUpperCase() + id.slice(1)).classList.toggle('active', id === m);
+    document.getElementById('panel' + id[0].toUpperCase() + id.slice(1)).classList.toggle('active', id === m);
+  });
+}
+
+/* ── Chart tab switching ───────────────────────────────────────────────── */
+function showTab(id) {
+  activePlotTab = id;
+  document.querySelectorAll('.chart-pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.chart-tab').forEach(b => b.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+  event.currentTarget.classList.add('active');
+  if (currentSurvey && id !== 'tabTable') redrawPlots(id);
+}
+
+/* ── Number input helper ───────────────────────────────────────────────── */
+function num(id, fallback) {
+  const v = parseFloat(document.getElementById(id).value);
+  return isNaN(v) ? fallback : v;
+}
+function str(id) { return document.getElementById(id).value.trim(); }
+
+/* ── Main compute function ─────────────────────────────────────────────── */
+function runDesign() {
+  try {
+    const name      = str('wellName') || 'DEMO';
+    const vsAzimuth = num('vsAzimuth', 0);
+    const azimuth   = num('azimuth', 0);
+
+    let survey;
+
+    if (currentMode === 'design') {
+      const designer = new WT.TrajectoryDesigner({
+        name, vsAzimuth, azimuth,
+        kop:       num('kop', 500),
+        buildRate: num('buildRate', 3),
+        mdStep:    num('mdStep', 30),
+        target: {
+          tvd:       num('targetTVD', 3000),
+          vs:        num('targetVS',  1500),
+          tolerance: num('tolerance', 20)
+        }
+      });
+      survey = designer.design();
+
+    } else if (currentMode === 'segment') {
+      const segs = JSON.parse(document.getElementById('segmentJSON').value);
+      const sb   = new WT.SegmentBuilder({ azimuth, mdStep: num('mdStep', 30) });
+      for (const seg of segs) {
+        if      (seg.type === 'vertical') sb.vertical(seg.length);
+        else if (seg.type === 'build')    sb.build(seg.targetInc, seg.buildRate, seg.azimuth);
+        else if (seg.type === 'drop')     sb.drop(seg.targetInc,  seg.dropRate,  seg.azimuth);
+        else if (seg.type === 'hold')     sb.hold(seg.length);
+        else if (seg.type === 'turn')     sb.turn(seg.targetAzi,  seg.turnRate);
+      }
+      survey = sb.toSurvey({ name, vsAzimuth });
+
+    } else {  // csv
+      survey = WT.Survey.fromCSV(document.getElementById('csvInput').value, { name, vsAzimuth });
+    }
+
+    currentSurvey = survey;
+    renderAll(survey);
+    setStatus('ok', `Computed ${survey.length} stations.`, survey.length);
+
+  } catch (err) {
+    setStatus('error', '⚠ ' + err.message);
+    console.error(err);
+  }
+}
+
+/* ── Render everything ─────────────────────────────────────────────────── */
+function renderAll(survey) {
+  updateStats(survey);
+  renderViolations(survey);
+  renderTable(survey);
+  redrawPlots(activePlotTab);
+}
+
+function redrawPlots(pane) {
+  if (!currentSurvey) return;
+  const s = currentSurvey;
+  if (pane === 'tab3d')   draw3D(s);
+  if (pane === 'tabVS')   drawVS(s);
+  if (pane === 'tabPlan') drawPlan(s);
+  if (pane === 'tabDLS')  drawDLS(s);
+}
+
+/* ── Plot helpers ──────────────────────────────────────────────────────── */
+const PLOT_LAYOUT = {
+  paper_bgcolor: '#0d1117',
+  plot_bgcolor:  '#161b22',
+  font:   { color: '#8b949e', size: 11 },
+  margin: { l: 60, r: 30, t: 40, b: 50 }
+};
+
+function draw3D(s) {
+  const r = s.getAll();
+  const trace = {
+    type: 'scatter3d', mode: 'lines+markers', name: s.name,
+    x: r.map(p => p.east),
+    y: r.map(p => p.north),
+    z: r.map(p => -p.tvd),
+    marker: { size: 3, color: r.map(p => p.md), colorscale: 'Viridis', showscale: true,
+              colorbar: { title: 'MD', thickness: 10, x: 0.95 } },
+    line:   { width: 5, color: '#1f6feb' },
+    hovertemplate: 'MD %{customdata[0]:.0f}m<br>TVD %{customdata[1]:.1f}m<br>INC %{customdata[2]:.1f}°',
+    customdata: r.map(p => [p.md, p.tvd, p.inc])
+  };
+  const layout = {
+    ...PLOT_LAYOUT,
+    title: { text: '3D Trajectory — ' + s.name, font: { color: '#e6edf3', size: 13 } },
+    scene: {
+      xaxis: { title: 'Easting (m)',  gridcolor: '#30363d', zerolinecolor: '#444' },
+      yaxis: { title: 'Northing (m)', gridcolor: '#30363d', zerolinecolor: '#444' },
+      zaxis: { title: 'TVD (m, inv)', gridcolor: '#30363d', zerolinecolor: '#444' },
+      bgcolor: '#161b22',
+      aspectmode: 'manual',
+      aspectratio: { x: 1, y: 1, z: 1.4 }
+    },
+    margin: { l: 0, r: 0, b: 0, t: 40 }
+  };
+  Plotly.react('plot3d', [trace], layout, { responsive: true, displayModeBar: true });
+}
+
+function drawVS(s) {
+  const r = s.getAll();
+  const trace = {
+    type: 'scatter', mode: 'lines+markers', name: s.name,
+    x: r.map(p => p.vs),
+    y: r.map(p => p.tvd),
+    marker: { size: 5, color: '#1f6feb' },
+    line:   { width: 2.5, color: '#1f6feb' },
+    hovertemplate: 'VS %{x:.1f}m, TVD %{y:.1f}m<br>MD %{customdata:.0f}m',
+    customdata: r.map(p => p.md)
+  };
+  Plotly.react('plotVS', [trace], {
+    ...PLOT_LAYOUT,
+    title: { text: 'Vertical Section', font: { color: '#e6edf3', size: 13 } },
+    xaxis: { title: 'Vertical Section (m)', gridcolor: '#30363d' },
+    yaxis: { title: 'TVD (m)', autorange: 'reversed', gridcolor: '#30363d' }
+  }, { responsive: true });
+}
+
+function drawPlan(s) {
+  const r = s.getAll();
+  const trace = {
+    type: 'scatter', mode: 'lines+markers', name: s.name,
+    x: r.map(p => p.east),
+    y: r.map(p => p.north),
+    marker: { size: 5, color: '#3fb950' },
+    line:   { width: 2.5, color: '#3fb950' },
+    hovertemplate: 'E %{x:.1f}m, N %{y:.1f}m<br>MD %{customdata:.0f}m',
+    customdata: r.map(p => p.md)
+  };
+  Plotly.react('plotPlan', [trace], {
+    ...PLOT_LAYOUT,
+    title: { text: 'Plan View (Horizontal)', font: { color: '#e6edf3', size: 13 } },
+    xaxis: { title: 'Easting (m)',  gridcolor: '#30363d', scaleanchor: 'y', scaleratio: 1 },
+    yaxis: { title: 'Northing (m)', gridcolor: '#30363d' }
+  }, { responsive: true });
+}
+
+function drawDLS(s) {
+  const r  = s.getAll();
+  const maxDLS = num('maxDLS', 5);
+  const mdMin  = r[0].md, mdMax = r[r.length-1].md;
+  const traces = [
+    {
+      type: 'scatter', mode: 'lines', name: 'DLS',
+      x: r.map(p => p.md), y: r.map(p => p.dls),
+      fill: 'tozeroy', fillcolor: 'rgba(31,111,235,0.15)',
+      line: { width: 2.5, color: '#1f6feb' }
+    },
+    {
+      type: 'scatter', mode: 'lines', name: 'Max DLS',
+      x: [mdMin, mdMax], y: [maxDLS, maxDLS],
+      line: { dash: 'dash', width: 1.5, color: '#f85149' },
+      hoverinfo: 'skip'
+    }
+  ];
+  Plotly.react('plotDLS', traces, {
+    ...PLOT_LAYOUT,
+    title: { text: 'Dogleg Severity Profile', font: { color: '#e6edf3', size: 13 } },
+    xaxis: { title: 'MD (m)',       gridcolor: '#30363d' },
+    yaxis: { title: 'DLS (°/30m)', gridcolor: '#30363d' },
+    legend: { font: { color: '#8b949e' } }
+  }, { responsive: true });
+}
+
+/* ── Stats bar ─────────────────────────────────────────────────────────── */
+function updateStats(survey) {
+  const st = survey.stats();
+  if (!st) return;
+  const last = survey.get(-1);
+  const maxDLS = num('maxDLS', 5);
+
+  document.getElementById('statMD').textContent     = st.totalMD.toFixed(0);
+  document.getElementById('statTVD').textContent    = st.endTVD.toFixed(0);
+  document.getElementById('statMaxDLS').textContent = st.maxDLS.toFixed(2);
+  document.getElementById('statVS').textContent     = st.endVS.toFixed(0);
+
+  const dlsCell = document.getElementById('statDLSCell');
+  dlsCell.className = 'stat-cell ' + (st.maxDLS > maxDLS ? 'warn' : 'good');
+}
+
+/* ── Constraint violations ─────────────────────────────────────────────── */
+function renderViolations(survey) {
+  const box = document.getElementById('violations');
+  const maxDLS  = num('maxDLS', 5);
+  const maxIncV = num('maxInc', 92);
+  const maxMDV  = num('maxMD', 6000);
+  const tolV    = num('tolerance', 20);
+
+  const violations = WT.validate(survey, {
+    maxDLS:            maxDLS,
+    warnDLS:           maxDLS * 0.8,
+    maxInc:            maxIncV,
+    maxMD:             maxMDV,
+    targetTolerance:   tolV
+  });
+
+  if (violations.length === 0) {
+    box.className = 'violations empty';
+    return;
+  }
+
+  box.className = 'violations';
+  box.innerHTML = violations.map(v =>
+    `<span class="viol-chip ${v.severity}">MD ${v.md}: ${v.message}</span>`
+  ).join('');
+}
+
+/* ── Survey table ──────────────────────────────────────────────────────── */
+function renderTable(survey) {
+  const tbody = document.getElementById('surveyTableBody');
+  const rows  = survey.getAll();
+  const maxDLS = num('maxDLS', 5);
+
+  tbody.innerHTML = rows.map(r => {
+    const dlsCls = r.dls > maxDLS ? ' class="hi"' : '';
+    return `<tr>
+      <td>${r.md.toFixed(1)}</td>
+      <td>${r.inc.toFixed(2)}</td>
+      <td>${r.azi.toFixed(2)}</td>
+      <td>${r.tvd.toFixed(2)}</td>
+      <td>${r.north.toFixed(2)}</td>
+      <td>${r.east.toFixed(2)}</td>
+      <td>${r.vs.toFixed(2)}</td>
+      <td${dlsCls}>${r.dls.toFixed(3)}</td>
+      <td>${r.closure.toFixed(2)}</td>
+    </tr>`;
+  }).join('');
+}
+
+/* ── CSV export ────────────────────────────────────────────────────────── */
+function exportCSV() {
+  if (!currentSurvey) { alert('No survey computed yet.'); return; }
+  const csv  = currentSurvey.toCSV({ decimals: 3 });
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const a    = document.createElement('a');
+  a.href     = URL.createObjectURL(blob);
+  a.download = (currentSurvey.name || 'survey') + '.csv';
+  a.click();
+}
+
+/* ── Status bar ────────────────────────────────────────────────────────── */
+function setStatus(type, msg, stations) {
+  const el = document.getElementById('statusText');
+  el.textContent  = msg;
+  el.className    = type === 'error' ? 'bad' : (type === 'ok' ? 'ok' : '');
+  document.getElementById('statusStations').textContent =
+    stations ? `${stations} stations` : '';
+}
+
+/* ── Example presets ───────────────────────────────────────────────────── */
+const EXAMPLES = {
+  jProfile: {
+    mode: 'segment',
+    segs: [
+      { type: 'vertical', length: 600 },
+      { type: 'build',    targetInc: 90, buildRate: 3 },
+      { type: 'hold',     length: 1800 }
+    ],
+    azimuth: 45, vsAzimuth: 45, name: 'J-Profile'
+  },
+  sProfile: {
+    mode: 'segment',
+    segs: [
+      { type: 'vertical', length: 400 },
+      { type: 'build',    targetInc: 30, buildRate: 3 },
+      { type: 'hold',     length: 600 },
+      { type: 'drop',     targetInc: 5,  dropRate: 2 },
+      { type: 'hold',     length: 800 }
+    ],
+    azimuth: 60, vsAzimuth: 60, name: 'S-Profile'
+  },
+  vertical: {
+    mode: 'csv',
+    csv: 'MD,INC,AZI\n0,0,0\n500,0,0\n1000,0,0\n2000,0,0\n3000,0,0',
+    name: 'Vertical Well'
+  }
+};
+
+function loadExample(key) {
+  const ex = EXAMPLES[key];
+  if (!ex) return;
+
+  document.getElementById('wellName').value   = ex.name;
+  if (ex.azimuth   !== undefined) document.getElementById('azimuth').value   = ex.azimuth;
+  if (ex.vsAzimuth !== undefined) document.getElementById('vsAzimuth').value = ex.vsAzimuth;
+
+  if (ex.mode === 'segment') {
+    setMode('segment');
+    document.getElementById('segmentJSON').value = JSON.stringify(ex.segs, null, 2);
+  } else if (ex.mode === 'csv') {
+    setMode('csv');
+    document.getElementById('csvInput').value = ex.csv;
+  }
+
+  runDesign();
+}
+
+/* ── Window resize ─────────────────────────────────────────────────────── */
+window.addEventListener('resize', () => {
+  ['plot3d','plotVS','plotPlan','plotDLS'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.data) Plotly.relayout(el, { autosize: true });
+  });
+});
+
+/* ── Boot: run default example ─────────────────────────────────────────── */
+window.addEventListener('DOMContentLoaded', () => {
+  runDesign();
+});
+</script>
+</body>
+</html>
