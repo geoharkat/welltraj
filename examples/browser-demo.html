@@ -324,7 +324,7 @@
     <path d="M12 2v8M12 10 6 20M12 10l6 10M6 20h12"/>
   </svg>
   <h1>welltraj</h1>
-  <span class="badge">v1.0.0</span>
+  <span class="badge">v2.0.0</span>
   <span class="sub">Well Trajectory Design &amp; Analysis</span>
 </header>
 
@@ -543,9 +543,9 @@ let activePlotTab = 'tab3d';
 /* ── Mode toggling ─────────────────────────────────────────────────────── */
 function setMode(m) {
   currentMode = m;
-  ['design','segment','csv'].forEach(id => {
-    document.getElementById('tab'    + id[0].toUpperCase() + id.slice(1)).classList.toggle('active', id === m);
-    document.getElementById('panel' + id[0].toUpperCase() + id.slice(1)).classList.toggle('active', id === m);
+  [['design','Design'], ['segment','Segment'], ['csv','CSV']].forEach(([id, suffix]) => {
+    document.getElementById('tab'   + suffix).classList.toggle('active', id === m);
+    document.getElementById('panel' + suffix).classList.toggle('active', id === m);
   });
 }
 

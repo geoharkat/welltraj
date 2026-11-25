@@ -1,21 +1,26 @@
 {
   "name": "welltraj",
-  "version": "1.0.0",
-  "description": "Full well trajectory design and analysis library — minimum curvature, segment-based design, Pareto optimization, anti-collision, survey comparison, and 2D/3D visualization.",
+  "version": "2.0.0",
+  "description": "Full well trajectory design and analysis library — minimum curvature, segment-based design, Pareto optimization, anti-collision screening, survey comparison, and 2D/3D visualization.",
   "type": "module",
-  "main": "./dist/welltraj.cjs.js",
+  "main": "./dist/welltraj.cjs",
   "module": "./dist/welltraj.esm.js",
   "browser": "./dist/welltraj.umd.js",
+  "unpkg": "./dist/welltraj.umd.js",
+  "jsdelivr": "./dist/welltraj.umd.js",
   "exports": {
     ".": {
       "import": "./dist/welltraj.esm.js",
-      "require": "./dist/welltraj.cjs.js"
-    }
+      "require": "./dist/welltraj.cjs"
+    },
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
   },
   "files": [
     "dist/",
     "src/",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {

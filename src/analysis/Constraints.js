@@ -19,12 +19,12 @@
  * @property {number}  [maxDLS]          - Max dogleg severity (°/30m), default none
  * @property {number}  [maxInc]          - Max inclination (°), default 90
  * @property {number}  [minInc]          - Min inclination (°), default 0
- * @property {number}  [maxBuildRate]    - Max build rate (°/30m), alias for maxDLS during build
- * @property {number}  [maxDropRate]     - Max drop rate (°/30m)
+ * @property {number}  [maxBuildRate]    - Max rate of inclination increase (°/30m)
+ * @property {number}  [maxDropRate]     - Max rate of inclination decrease (°/30m)
  * @property {number}  [maxMD]           - Max allowed measured depth
  * @property {number}  [targetTVD]       - Expected target TVD
- * @property {number}  [targetNorth]     - Expected target northing
- * @property {number}  [targetEast]      - Expected target easting
+ * @property {number}  [targetNorth]     - Expected target northing. With neither northing nor
+ * @property {number}  [targetEast]      -   easting, only the TVD of the last station is checked
  * @property {number}  [targetTolerance] - Acceptable miss distance (default 10)
  * @property {number}  [warnDLS]         - Warning threshold for DLS
  */
@@ -44,18 +44,19 @@ export function validate(survey, constraints = {}) {
   const {
     maxDLS, warnDLS, maxInc = 90, minInc = 0,
     maxBuildRate, maxDropRate, maxMD,
-    targetTVD, targetNorth = 0, targetEast = 0, targetTolerance = 10
+    targetTVD, targetNorth, targetEast, targetTolerance = 10
   } = constraints;
+  const EPS = 1e-6;   // ignore floating-point noise on a value sitting exactly on a limit
 
   for (const r of results) {
     // DLS check
-    if (maxDLS !== undefined && r.dls > maxDLS) {
+    if (maxDLS !== undefined && r.dls > maxDLS + EPS) {
       violations.push({
         type: 'MAX_DLS', severity: 'error',
         message: `DLS ${r.dls.toFixed(2)}°/30m exceeds limit of ${maxDLS}°/30m`,
         md: r.md, value: r.dls, limit: maxDLS
       });
-    } else if (warnDLS !== undefined && r.dls > warnDLS) {
+    } else if (warnDLS !== undefined && r.dls > warnDLS + EPS) {
       violations.push({
         type: 'WARN_DLS', severity: 'warning',
         message: `DLS ${r.dls.toFixed(2)}°/30m exceeds warning threshold of ${warnDLS}°/30m`,
@@ -64,14 +65,14 @@ export function validate(survey, constraints = {}) {
     }
 
     // Inclination checks
-    if (r.inc > maxInc) {
+    if (r.inc > maxInc + EPS) {
       violations.push({
         type: 'MAX_INC', severity: 'error',
         message: `Inclination ${r.inc.toFixed(2)}° exceeds maximum of ${maxInc}°`,
         md: r.md, value: r.inc, limit: maxInc
       });
     }
-    if (r.inc < minInc) {
+    if (r.inc < minInc - EPS) {
       violations.push({
         type: 'MIN_INC', severity: 'error',
         message: `Inclination ${r.inc.toFixed(2)}° below minimum of ${minInc}°`,
@@ -92,27 +93,25 @@ export function validate(survey, constraints = {}) {
     }
   }
 
-  // Build/drop rate checks (per-segment)
-  const effMaxBuild = maxBuildRate ?? maxDLS;
-  const effMaxDrop  = maxDropRate  ?? maxDLS;
-
-  if (effMaxBuild !== undefined || effMaxDrop !== undefined) {
+  // Build/drop rate checks (per segment, inclination change only)
+  if (maxBuildRate !== undefined || maxDropRate !== undefined) {
     for (let i = 1; i < results.length; i++) {
       const r0 = results[i - 1], r1 = results[i];
-      const deltaInc = r1.inc - r0.inc;
+      if (!(r1.md > r0.md)) continue;
+      const rate = (r1.inc - r0.inc) / (r1.md - r0.md) * 30;
 
-      if (deltaInc > 0 && effMaxBuild !== undefined && r1.dls > effMaxBuild) {
+      if (maxBuildRate !== undefined && rate > maxBuildRate + EPS) {
         violations.push({
           type: 'MAX_BUILD_RATE', severity: 'error',
-          message: `Build rate ${r1.dls.toFixed(2)}°/30m exceeds limit of ${effMaxBuild}°/30m at MD ${r1.md}`,
-          md: r1.md, value: r1.dls, limit: effMaxBuild
+          message: `Build rate ${rate.toFixed(2)}°/30m exceeds limit of ${maxBuildRate}°/30m at MD ${r1.md}`,
+          md: r1.md, value: rate, limit: maxBuildRate
         });
       }
-      if (deltaInc < 0 && effMaxDrop !== undefined && r1.dls > effMaxDrop) {
+      if (maxDropRate !== undefined && -rate > maxDropRate + EPS) {
         violations.push({
           type: 'MAX_DROP_RATE', severity: 'error',
-          message: `Drop rate ${r1.dls.toFixed(2)}°/30m exceeds limit of ${effMaxDrop}°/30m at MD ${r1.md}`,
-          md: r1.md, value: r1.dls, limit: effMaxDrop
+          message: `Drop rate ${(-rate).toFixed(2)}°/30m exceeds limit of ${maxDropRate}°/30m at MD ${r1.md}`,
+          md: r1.md, value: -rate, limit: maxDropRate
         });
       }
     }
@@ -121,17 +120,16 @@ export function validate(survey, constraints = {}) {
   // Landing target check
   if (targetTVD !== undefined) {
     const last = results[results.length - 1];
-    const dn = last.north - targetNorth;
-    const de = last.east  - targetEast;
-    const dv = last.tvd   - targetTVD;
-    const miss3D = Math.sqrt(dn * dn + de * de + dv * dv);
-    const missH  = Math.sqrt(dn * dn + de * de);
+    const horizontal = targetNorth !== undefined || targetEast !== undefined;
+    const dn = horizontal ? last.north - (targetNorth ?? 0) : 0;
+    const de = horizontal ? last.east  - (targetEast  ?? 0) : 0;
+    const miss = Math.hypot(dn, de, last.tvd - targetTVD);
 
-    if (miss3D > targetTolerance) {
+    if (miss > targetTolerance) {
       violations.push({
         type: 'TARGET_MISS', severity: 'error',
-        message: `Well TD misses target by ${miss3D.toFixed(1)} (tolerance: ${targetTolerance})`,
-        md: last.md, value: miss3D, limit: targetTolerance
+        message: `Well TD misses target by ${miss.toFixed(1)} (tolerance: ${targetTolerance})`,
+        md: last.md, value: miss, limit: targetTolerance
       });
     }
   }

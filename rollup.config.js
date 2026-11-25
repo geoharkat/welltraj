@@ -1,11 +1,14 @@
 import resolve from '@rollup/plugin-node-resolve';
 import terser from '@rollup/plugin-terser';
+import { readFileSync } from 'node:fs';
+
+const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
 const input = 'src/index.js';
 const external = ['plotly.js-dist', 'three'];
 
 const banner = `/*!
- * welltraj v${process.env.npm_package_version || '1.0.0'}
+ * welltraj v${version}
  * Well trajectory design and analysis library
  * (c) Ismail Harkat — MIT License
  */`;
@@ -28,7 +31,7 @@ export default [
     input,
     external,
     output: {
-      file: 'dist/welltraj.cjs.js',
+      file: 'dist/welltraj.cjs',
       format: 'cjs',
       sourcemap: true,
       exports: 'named',

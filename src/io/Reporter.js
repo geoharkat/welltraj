@@ -135,12 +135,8 @@ export function comparisonTable(comparisons, options = {}) {
  */
 export function jsonReport(survey) {
   return {
-    name:      survey.name,
-    vsAzimuth: survey.vsAzimuth,
-    origin:    survey.origin,
-    stats:     survey.stats(),
-    stations:  survey.getStations(),
-    results:   survey.getAll()
+    ...survey.toJSON(),
+    stats: survey.stats()
   };
 }
 

@@ -6,13 +6,15 @@
  */
 
 import { TrajectoryDesigner } from './TrajectoryDesigner.js';
+import { minSeparationFactor } from '../analysis/AntiCollision.js';
 
 /**
  * @typedef {Object} DesignCandidate
  * @property {import('../core/Survey.js').Survey} survey   - Computed survey
  * @property {number} md          - Total measured depth
  * @property {number} tortuosity  - Sum of dogleg angles (°)
- * @property {number} collision   - Collision risk score (0 = best, higher = worse)
+ * @property {number} collision   - Sum over offsets of 1 / minimum separation factor
+ *                                 (0 = no offsets, higher = worse)
  * @property {Object} params      - Design parameters that produced this candidate
  */
 
@@ -23,6 +25,7 @@ import { TrajectoryDesigner } from './TrajectoryDesigner.js';
  * @property {number[]} kopValues         - KOP depth samples to try
  * @property {number[]} [azimuthValues]   - Azimuth perturbations around base azimuth
  * @property {Array<import('../analysis/AntiCollision.js').OffsetWell>} [offsetWells]
+ * @property {import('../analysis/AntiCollision.js').AntiCollisionOptions} [antiCollision]
  * @property {number[]} [weights]         - Objective weights [wMD, wTortuosity, wCollision], default [1,1,1]
  */
 
@@ -34,8 +37,9 @@ export class Optimizer {
     this.baseOptions   = options.baseOptions   ?? {};
     this.buildRates    = options.buildRates    ?? [2, 3, 4, 5];
     this.kopValues     = options.kopValues     ?? [300, 500, 700, 1000];
-    this.azimuthValues = options.azimuthValues ?? [this.baseOptions.azimuth ?? 0];
+    this.azimuthValues = options.azimuthValues ?? [this.baseOptions.azimuth];
     this.offsetWells   = options.offsetWells   ?? [];
+    this.antiCollision = options.antiCollision ?? {};
     this.weights       = options.weights       ?? [1, 1, 1];
   }
 
@@ -45,7 +49,10 @@ export class Optimizer {
    */
   run() {
     const all = this._generateCandidates();
-    if (all.length === 0) throw new Error('Optimizer: no valid candidates generated');
+    if (all.length === 0) {
+      const reason = this._lastError ? `: ${this._lastError.message}` : '';
+      throw new Error(`Optimizer: no valid candidates generated${reason}`);
+    }
 
     const front = paretoFront(all);
     const knee  = selectKnee(front, this.weights);
@@ -60,31 +67,23 @@ export class Optimizer {
     for (const kop of this.kopValues) {
       for (const buildRate of this.buildRates) {
         for (const azimuth of this.azimuthValues) {
+          let survey;
           try {
-            const opts = {
-              ...this.baseOptions,
-              kop,
-              buildRate,
-              azimuth,
-              vsAzimuth: this.baseOptions.vsAzimuth ?? azimuth
-            };
-            const designer = new TrajectoryDesigner(opts);
-            const survey = designer.design();
-            const stats = survey.stats();
-            if (!stats) continue;
-
-            const collision = this._collisionScore(survey);
-
-            candidates.push({
-              survey,
-              md:         stats.totalMD,
-              tortuosity: stats.totalTortuosity,
-              collision,
-              params: { kop, buildRate, azimuth }
-            });
-          } catch (_) {
-            // Skip invalid combinations silently
+            survey = new TrajectoryDesigner({ ...this.baseOptions, kop, buildRate, azimuth }).design();
+          } catch (error) {
+            this._lastError = error;   // this combination cannot reach the target
+            continue;
           }
+          const stats = survey.stats();
+          if (!stats) continue;
+
+          candidates.push({
+            survey,
+            md:         stats.totalMD,
+            tortuosity: stats.totalTortuosity,
+            collision:  this._collisionScore(survey),
+            params: { kop, buildRate, azimuth: azimuth ?? survey.get(0).azi }
+          });
         }
       }
     }
@@ -92,18 +91,12 @@ export class Optimizer {
     return candidates;
   }
 
-  /** Collision risk: sum of (1/SF) for all offset wells across all survey stations. */
+  /** Collision risk: sum of 1 / minimum SF over the offset wells. */
   _collisionScore(survey) {
-    if (this.offsetWells.length === 0) return 0;
-    const results = survey.getAll();
-    let score = 0;
-    for (const r of results) {
-      for (const ow of this.offsetWells) {
-        const sf = _simpleSF(r, ow);
-        if (sf > 0) score += 1 / sf;
-      }
-    }
-    return score;
+    return this.offsetWells.reduce((score, well) => {
+      const { sf } = minSeparationFactor(survey, [well], this.antiCollision);
+      return score + 1 / Math.max(sf, 1e-6);
+    }, 0);
   }
 }
 
@@ -160,19 +153,4 @@ function _dominates(a, b) {
   // a dominates b if a is no worse in all objectives and strictly better in at least one
   return a.md <= b.md && a.tortuosity <= b.tortuosity && a.collision <= b.collision &&
     (a.md < b.md || a.tortuosity < b.tortuosity || a.collision < b.collision);
-}
-
-function _simpleSF(r, ow) {
-  if (!ow || !ow.results || ow.results.length === 0) return Infinity;
-  let minDist = Infinity;
-  for (const or of ow.results) {
-    const dn = r.north - or.north;
-    const de = r.east  - or.east;
-    const dv = r.tvd   - or.tvd;
-    const d  = Math.sqrt(dn * dn + de * de + dv * dv);
-    if (d < minDist) minDist = d;
-  }
-  const r1 = ow.radius ?? 5;
-  const r2 = 5; // design well assumed radius
-  return minDist / (r1 + r2);
 }

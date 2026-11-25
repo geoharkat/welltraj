@@ -1,5 +1,5 @@
 /*!
- * welltraj v1.0.0
+ * welltraj v2.0.0
  * Well trajectory design and analysis library
  * (c) Ismail Harkat — MIT License
  */
@@ -7,15 +7,58 @@
  * @module MinCurvature
  * @description Minimum Curvature Method — industry-standard algorithm for converting
  * survey measurements (MD, INC, AZI) into 3D Cartesian coordinates.
- * All angles in degrees; depths and distances in the user's chosen unit (metres or feet).
+ * All angles in degrees. Dogleg severity is reported per 30 units of measured depth,
+ * so the usual °/30 m applies when depths are in metres.
  */
 
 const D2R$4 = Math.PI / 180;
 const R2D$1 = 180 / Math.PI;
+const MD_TOL$1 = 1e-6;
+
+/** Unit tangent [north, east, down] of an orientation. */
+function tangent(inc, azi) {
+  const i = inc * D2R$4, a = azi * D2R$4;
+  return [Math.sin(i) * Math.cos(a), Math.sin(i) * Math.sin(a), Math.cos(i)];
+}
+
+/** Angle between two unit vectors (radians); stable for very small angles. */
+function _angleBetween(t1, t2) {
+  const dot = t1[0] * t2[0] + t1[1] * t2[1] + t1[2] * t2[2];
+  const cx = t1[1] * t2[2] - t1[2] * t2[1];
+  const cy = t1[2] * t2[0] - t1[0] * t2[2];
+  const cz = t1[0] * t2[1] - t1[1] * t2[0];
+  return Math.atan2(Math.hypot(cx, cy, cz), dot);
+}
+
+/** Tangent at fraction `f` (0–1) of the circular arc from `t1` to `t2`. */
+function slerp(t1, t2, f) {
+  const dl = _angleBetween(t1, t2);
+  if (dl < 1e-8) return [...t2];
+  const w1 = Math.sin((1 - f) * dl) / Math.sin(dl);
+  const w2 = Math.sin(f * dl) / Math.sin(dl);
+  const t = [0, 1, 2].map(k => w1 * t1[k] + w2 * t2[k]);
+  const len = Math.hypot(...t);
+  return t.map(v => v / len);
+}
+
+/** Wrap an azimuth into [0, 360). */
+function normalizeAzimuth(azi) {
+  const a = ((azi % 360) + 360) % 360;
+  return a > 360 - 1e-9 ? 0 : a;
+}
+
+/**
+ * Orientation of a unit tangent. A vertical tangent has no azimuth,
+ * so `fallbackAzi` is returned for it.
+ */
+function orientation(t, fallbackAzi = 0) {
+  const horizontal = Math.hypot(t[0], t[1]);
+  const azi = horizontal > 1e-7 ? Math.atan2(t[1], t[0]) * R2D$1 : fallbackAzi;
+  return { inc: Math.atan2(horizontal, t[2]) * R2D$1, azi: normalizeAzimuth(azi) };
+}
 
 /**
  * Compute dogleg angle between two survey orientations (degrees).
- * Uses the spherical law of cosines for directional survey calculations.
  * @param {number} inc1 - Inclination at station 1 (°)
  * @param {number} azi1 - Azimuth at station 1 (°)
  * @param {number} inc2 - Inclination at station 2 (°)
@@ -23,10 +66,7 @@ const R2D$1 = 180 / Math.PI;
  * @returns {number} Dogleg angle in degrees
  */
 function dogleg(inc1, azi1, inc2, azi2) {
-  const i1 = inc1 * D2R$4, a1 = azi1 * D2R$4;
-  const i2 = inc2 * D2R$4, a2 = azi2 * D2R$4;
-  const cos_dl = Math.cos(i2 - i1) - Math.sin(i1) * Math.sin(i2) * (1 - Math.cos(a2 - a1));
-  return Math.acos(Math.max(-1, Math.min(1, cos_dl))) * R2D$1;
+  return _angleBetween(tangent(inc1, azi1), tangent(inc2, azi2)) * R2D$1;
 }
 
 /**
@@ -51,7 +91,7 @@ function doglegSeverity(inc1, azi1, inc2, azi2, dmd) {
  */
 function ratioFactor(dl_deg) {
   const dl_rad = dl_deg * D2R$4;
-  return dl_rad < 1e-10 ? 1 : (2 / dl_rad) * Math.tan(dl_rad / 2);
+  return dl_rad < 1e-8 ? 1 : (2 / dl_rad) * Math.tan(dl_rad / 2);
 }
 
 /**
@@ -64,26 +104,78 @@ function segment(s1, s2) {
   const dmd = s2.md - s1.md;
   if (dmd <= 0) return { dTVD: 0, dNorth: 0, dEast: 0, dls: 0, dl: 0 };
 
-  const i1 = s1.inc * D2R$4, a1 = s1.azi * D2R$4;
-  const i2 = s2.inc * D2R$4, a2 = s2.azi * D2R$4;
-  const dl = dogleg(s1.inc, s1.azi, s2.inc, s2.azi);
-  const rf = ratioFactor(dl);
+  const t1 = tangent(s1.inc, s1.azi), t2 = tangent(s2.inc, s2.azi);
+  const dl = _angleBetween(t1, t2) * R2D$1;
+  const k = (dmd / 2) * ratioFactor(dl);
 
   return {
-    dTVD:   (dmd / 2) * (Math.cos(i1) + Math.cos(i2)) * rf,
-    dNorth: (dmd / 2) * (Math.sin(i1) * Math.cos(a1) + Math.sin(i2) * Math.cos(a2)) * rf,
-    dEast:  (dmd / 2) * (Math.sin(i1) * Math.sin(a1) + Math.sin(i2) * Math.sin(a2)) * rf,
-    dls: doglegSeverity(s1.inc, s1.azi, s2.inc, s2.azi, dmd),
+    dTVD:   k * (t1[2] + t2[2]),
+    dNorth: k * (t1[0] + t2[0]),
+    dEast:  k * (t1[1] + t2[1]),
+    dls:    dl / dmd * 30,
     dl
   };
 }
 
 /**
+ * Check raw stations and return clean numeric copies (azimuth wrapped to [0, 360)).
+ * Throws on blank or non-numeric values, inclination outside 0–180°, or measured
+ * depth going backwards: a silently repaired survey gives a wrong well path.
+ * @param {Array<{md:number, inc:number, azi:number}>} stations
+ * @returns {Array<{md:number, inc:number, azi:number}>}
+ */
+function normalizeStations(stations) {
+  if (!Array.isArray(stations)) throw new Error('Survey stations must be an array of {md, inc, azi}');
+  const number = (value, name, i) => {
+    const blank = value === null || value === undefined || (typeof value === 'string' && value.trim() === '');
+    const n = blank ? NaN : Number(value);
+    if (!Number.isFinite(n)) throw new Error(`Station ${i + 1}: ${name} is missing or not a number`);
+    return n;
+  };
+  const out = [];
+  stations.forEach((s, i) => {
+    const md  = number(s?.md, 'md', i);
+    const inc = number(s?.inc, 'inc', i);
+    const azi = normalizeAzimuth(number(s?.azi, 'azi', i));
+    if (inc < 0 || inc > 180) throw new Error(`Station ${i + 1}: inclination ${inc} is outside 0–180°`);
+    const prev = out[out.length - 1];
+    if (prev) {
+      if (md < prev.md - MD_TOL$1) {
+        throw new Error(`Station ${i + 1}: measured depth ${md} is less than the previous ${prev.md}`);
+      }
+      if (md - prev.md <= MD_TOL$1 && dogleg(prev.inc, prev.azi, inc, azi) > 0.01) {
+        throw new Error(`Station ${i + 1}: two different orientations at measured depth ${md}`);
+      }
+    }
+    out.push({ md, inc, azi });
+  });
+  return out;
+}
+
+/** Add vertical section and closure to a position. */
+function withDerived(point, vsAzimuth = 0) {
+  const vsRad = vsAzimuth * D2R$4;
+  point.vs = point.north * Math.cos(vsRad) + point.east * Math.sin(vsRad);
+  point.closure = Math.hypot(point.north, point.east);
+  point.closureAzi = point.closure > MD_TOL$1
+    ? normalizeAzimuth(Math.atan2(point.east, point.north) * R2D$1)
+    : 0;
+  return point;
+}
+
+/**
  * Compute the full survey from an array of raw stations using the minimum curvature method.
+ *
+ * Position of the first station:
+ *  - `origin.tvd` given: `origin` is the position of the first station.
+ *  - otherwise `origin.north` / `origin.east` (default 0) are the surface location. A first
+ *    station at MD 0 (or above) sits there at TVD 0. A first station deeper than MD 0 is
+ *    tied in from the surface, assuming a vertical station at MD 0.
+ *
  * @param {Array<{md:number, inc:number, azi:number}>} stations - Raw survey stations
  * @param {number} [vsAzimuth=0] - Reference azimuth for the vertical section projection (°)
- * @param {{ tvd?:number, north?:number, east?:number }} [origin] - Starting coordinates
- * @returns {Array<SurveyResult>} Computed results for each station
+ * @param {{ tvd?:number, north?:number, east?:number }} [origin]
+ * @returns {Array<SurveyResult>} Computed results, one per station
  *
  * @typedef {Object} SurveyResult
  * @property {number} md          - Measured depth
@@ -95,48 +187,33 @@ function segment(s1, s2) {
  * @property {number} vs          - Vertical Section (projection on vsAzimuth)
  * @property {number} dls         - Dogleg Severity (°/30 units)
  * @property {number} dl          - Dogleg angle for this segment (°)
- * @property {number} closure     - Horizontal closure distance from origin
+ * @property {number} closure     - Horizontal closure distance from the coordinate origin
  * @property {number} closureAzi  - Closure azimuth (°)
  */
 function compute(stations, vsAzimuth = 0, origin = {}) {
   if (!stations || stations.length === 0) return [];
+  const list = normalizeStations(stations);
+  const o = origin || {};
 
-  const vsRad = vsAzimuth * D2R$4;
-  let tvd   = origin.tvd   || 0;
-  let north = origin.north || 0;
-  let east  = origin.east  || 0;
+  let start = { tvd: o.tvd ?? 0, north: o.north ?? 0, east: o.east ?? 0 };
+  if (o.tvd === undefined && list[0].md > MD_TOL$1) {
+    const tie = segment({ md: 0, inc: 0, azi: list[0].azi }, list[0]);
+    start = { tvd: tie.dTVD, north: start.north + tie.dNorth, east: start.east + tie.dEast };
+  }
 
-  const results = [];
+  const results = [withDerived({ ...list[0], ...start, dls: 0, dl: 0 }, vsAzimuth)];
 
-  results.push({
-    md: stations[0].md,
-    inc: stations[0].inc,
-    azi: stations[0].azi,
-    tvd, north, east,
-    vs: north * Math.cos(vsRad) + east * Math.sin(vsRad),
-    dls: 0, dl: 0, closure: 0, closureAzi: 0
-  });
-
-  for (let i = 1; i < stations.length; i++) {
-    const seg = segment(stations[i - 1], stations[i]);
-    tvd   += seg.dTVD;
-    north += seg.dNorth;
-    east  += seg.dEast;
-
-    const vs = north * Math.cos(vsRad) + east * Math.sin(vsRad);
-    const closure = Math.sqrt(north * north + east * east);
-    let closureAzi = Math.atan2(east, north) * R2D$1;
-    if (closureAzi < 0) closureAzi += 360;
-
-    results.push({
-      md:    stations[i].md,
-      inc:   stations[i].inc,
-      azi:   stations[i].azi,
-      tvd, north, east, vs,
+  for (let i = 1; i < list.length; i++) {
+    const prev = results[i - 1];
+    const seg = segment(list[i - 1], list[i]);
+    results.push(withDerived({
+      ...list[i],
+      tvd:   prev.tvd   + seg.dTVD,
+      north: prev.north + seg.dNorth,
+      east:  prev.east  + seg.dEast,
       dls:   seg.dls,
-      dl:    seg.dl,
-      closure, closureAzi
-    });
+      dl:    seg.dl
+    }, vsAzimuth));
   }
 
   return results;
@@ -192,45 +269,41 @@ function stats(results) {
  * @module Interpolation
  * @description Survey interpolation and extrapolation along a computed trajectory.
  * All functions accept the results array from MinCurvature.compute().
+ *
+ * Between stations the position follows the minimum-curvature arc, so an interpolated
+ * point lies on the same path the stations were computed from. Beyond the surveyed
+ * interval the path is projected straight along the end tangent and the returned point
+ * carries `extrapolated: true`.
  */
 
 
 const D2R$3 = Math.PI / 180;
+const MD_TOL = 1e-6;
 
 /**
  * Interpolate (or extrapolate) survey position at a given measured depth.
- * Uses single-segment minimum curvature between the two bounding stations.
  * @param {import('./MinCurvature.js').SurveyResult[]} results
  * @param {number} md - Target measured depth
  * @param {number} [vsAzimuth=0] - VS reference azimuth (°)
  * @returns {import('./MinCurvature.js').SurveyResult|null}
  */
 function atMD(results, md, vsAzimuth = 0) {
-  if (!results || results.length === 0) return null;
+  if (!results || results.length === 0 || !Number.isFinite(md)) return null;
+  const first = results[0], last = results[results.length - 1];
 
-  // Exact match
-  const exact = results.find(r => r.md === md);
-  if (exact) return { ...exact };
+  if (md < first.md - MD_TOL) return _projectTangent(first, md, vsAzimuth);
+  if (md > last.md + MD_TOL)  return _projectTangent(last, md, vsAzimuth);
 
-  // Extrapolate below first station
-  if (md < results[0].md) {
-    return _interpolateSegment(results[0], results[Math.min(1, results.length - 1)], md, vsAzimuth);
-  }
-
-  // Extrapolate beyond last station
-  if (md > results[results.length - 1].md) {
-    const n = results.length;
-    return _interpolateSegment(results[n - 2], results[n - 1], md, vsAzimuth);
-  }
-
-  // Binary search for bracketing pair
+  // Binary search for the bracketing pair
   let lo = 0, hi = results.length - 1;
   while (lo + 1 < hi) {
     const mid = (lo + hi) >> 1;
     if (results[mid].md <= md) lo = mid; else hi = mid;
   }
-
-  return _interpolateSegment(results[lo], results[hi], md, vsAzimuth);
+  const a = results[lo], b = results[hi];
+  if (Math.abs(md - a.md) <= MD_TOL) return { ...a };
+  if (Math.abs(md - b.md) <= MD_TOL) return { ...b };
+  return _onArc(a, b, md, vsAzimuth);
 }
 
 /**
@@ -238,114 +311,111 @@ function atMD(results, md, vsAzimuth = 0) {
  * @param {import('./MinCurvature.js').SurveyResult[]} results
  * @param {number} tvd
  * @param {number} [vsAzimuth=0]
- * @returns {import('./MinCurvature.js').SurveyResult|null}
+ * @returns {import('./MinCurvature.js').SurveyResult|null} null if the TVD is never reached
  */
 function atTVD(results, tvd, vsAzimuth = 0) {
-  if (!results || results.length === 0) return null;
-
-  const exact = results.find(r => r.tvd === tvd);
-  if (exact) return { ...exact };
-
-  for (let i = 1; i < results.length; i++) {
-    const r0 = results[i - 1], r1 = results[i];
-    if ((r0.tvd <= tvd && tvd <= r1.tvd) || (r1.tvd <= tvd && tvd <= r0.tvd)) {
-      const t = (tvd - r0.tvd) / (r1.tvd - r0.tvd);
-      const md = r0.md + t * (r1.md - r0.md);
-      return _interpolateSegment(r0, r1, md, vsAzimuth);
-    }
-  }
-
-  return null;
+  return _firstCrossing(results, p => p.tvd - tvd, vsAzimuth);
 }
 
 /**
  * Find the survey point at a given Vertical Section distance (first occurrence).
  * @param {import('./MinCurvature.js').SurveyResult[]} results
  * @param {number} vs
- * @param {number} [vsAzimuth=0]
- * @returns {import('./MinCurvature.js').SurveyResult|null}
+ * @param {number} [vsAzimuth] - azimuth the results' `vs` was computed with;
+ *                               worked out from the results when omitted
+ * @returns {import('./MinCurvature.js').SurveyResult|null} null if the VS is never reached
  */
-function atVS(results, vs, vsAzimuth = 0) {
+function atVS(results, vs, vsAzimuth) {
   if (!results || results.length === 0) return null;
-
-  const exact = results.find(r => r.vs === vs);
-  if (exact) return { ...exact };
-
-  for (let i = 1; i < results.length; i++) {
-    const r0 = results[i - 1], r1 = results[i];
-    if ((r0.vs <= vs && vs <= r1.vs) || (r1.vs <= vs && vs <= r0.vs)) {
-      const t = (vs - r0.vs) / (r1.vs - r0.vs);
-      const md = r0.md + t * (r1.md - r0.md);
-      return _interpolateSegment(r0, r1, md, vsAzimuth);
-    }
-  }
-
-  return null;
+  const azimuth = vsAzimuth ?? _vsAzimuthOf(results);
+  const c = Math.cos(azimuth * D2R$3), s = Math.sin(azimuth * D2R$3);
+  return _firstCrossing(results, p => p.north * c + p.east * s - vs, azimuth);
 }
 
 // ─────────────────── Internal ───────────────────
 
-/**
- * Interpolate a point at `targetMD` inside (or beyond) the segment [s0, s1].
- * Works for extrapolation too — just continues the segment's curvature.
- */
-function _interpolateSegment(s0, s1, targetMD, vsAzimuth) {
-  const dmd_full = s1.md - s0.md;
-
-  // If both stations are at the same MD, return s0 coords at targetMD
-  if (Math.abs(dmd_full) < 1e-10) {
-    return _buildResult(targetMD, s0.inc, s0.azi, s0.tvd, s0.north, s0.east, vsAzimuth, 0, 0);
-  }
-
-  // For extrapolation beyond s1 (or below s0), project from s1 (or s0) using the
-  // orientation at that station, holding the direction constant (tangential method).
-  if (targetMD > s1.md) {
-    return _projectTangent(s1, targetMD, vsAzimuth);
-  }
-  if (targetMD < s0.md) {
-    return _projectTangent(s0, targetMD, vsAzimuth);
-  }
-
-  // Standard interpolation within segment using minimum curvature
-  const t = (targetMD - s0.md) / dmd_full;
-  const midInc = s0.inc + t * (s1.inc - s0.inc);
-  const midAzi = _lerpAzi(s0.azi, s1.azi, t);
-
-  const syntheticEnd = { md: targetMD, inc: midInc, azi: midAzi };
-  const seg = segment(s0, syntheticEnd);
-
-  const tvd   = s0.tvd   + seg.dTVD;
-  const north = s0.north + seg.dNorth;
-  const east  = s0.east  + seg.dEast;
-
-  return _buildResult(targetMD, midInc, midAzi, tvd, north, east, vsAzimuth, seg.dls, seg.dl);
+/** Point at `md` on the minimum-curvature arc between stations a and b. */
+function _onArc(a, b, md, vsAzimuth) {
+  const f = (md - a.md) / (b.md - a.md);
+  const t1 = tangent(a.inc, a.azi), t2 = tangent(b.inc, b.azi);
+  const dl = dogleg(a.inc, a.azi, b.inc, b.azi);
+  const t = slerp(t1, t2, f);
+  const k = (md - a.md) / 2 * ratioFactor(dl * f);
+  return withDerived({
+    md,
+    ...orientation(t, b.azi),
+    tvd:   a.tvd   + k * (t1[2] + t[2]),
+    north: a.north + k * (t1[0] + t[0]),
+    east:  a.east  + k * (t1[1] + t[1]),
+    dls:   dl / (b.md - a.md) * 30,
+    dl:    dl * f
+  }, vsAzimuth);
 }
 
-/** Project along current tangent direction (used for extrapolation). */
-function _projectTangent(station, targetMD, vsAzimuth) {
-  const dmd = targetMD - station.md;
-  const iRad = station.inc * D2R$3;
-  const aRad = station.azi * D2R$3;
-  const tvd   = station.tvd   + dmd * Math.cos(iRad);
-  const north = station.north + dmd * Math.sin(iRad) * Math.cos(aRad);
-  const east  = station.east  + dmd * Math.sin(iRad) * Math.sin(aRad);
-  return _buildResult(targetMD, station.inc, station.azi, tvd, north, east, vsAzimuth, 0, 0);
+/** Project along the tangent of an end station (used for extrapolation). */
+function _projectTangent(station, md, vsAzimuth) {
+  const d = md - station.md;
+  const t = tangent(station.inc, station.azi);
+  return withDerived({
+    md,
+    inc:   station.inc,
+    azi:   station.azi,
+    tvd:   station.tvd   + d * t[2],
+    north: station.north + d * t[0],
+    east:  station.east  + d * t[1],
+    dls:   0,
+    dl:    0,
+    extrapolated: true
+  }, vsAzimuth);
 }
 
-/** Assemble a full SurveyResult from components. */
-function _buildResult(md, inc, azi, tvd, north, east, vsAzimuth, dls, dl) {
-  const vsRad = vsAzimuth * D2R$3;
-  const vs = north * Math.cos(vsRad) + east * Math.sin(vsRad);
-  const closure = Math.sqrt(north * north + east * east);
-  let closureAzi = Math.atan2(east, north) * (180 / Math.PI);
-  if (closureAzi < 0) closureAzi += 360;
-  return { md, inc, azi, tvd, north, east, vs, dls, dl, closure, closureAzi };
+/** First point along the surveyed interval where fn(point) is zero or changes sign. */
+function _firstCrossing(results, fn, vsAzimuth) {
+  if (!results || results.length === 0) return null;
+  const TOL = 1e-6;
+  let a = results[0], fa = fn(a);
+  if (Math.abs(fa) <= TOL) return { ...a };
+
+  for (let i = 1; i < results.length; i++) {
+    const s0 = results[i - 1], s1 = results[i];
+    if (s1.md - s0.md <= MD_TOL) continue;
+    // Split curved intervals: depth or VS can reverse inside one of them
+    const pieces = Math.max(1, Math.ceil(dogleg(s0.inc, s0.azi, s1.inc, s1.azi) / 2));
+    for (let j = 1; j <= pieces; j++) {
+      const b = j === pieces ? s1 : _onArc(s0, s1, s0.md + (s1.md - s0.md) * j / pieces, vsAzimuth);
+      const fb = fn(b);
+      if (Math.abs(fb) <= TOL) return atMD(results, b.md, vsAzimuth);
+      if (fa * fb < 0) {
+        let lo = a.md, hi = b.md;
+        for (let k = 0; k < 60; k++) {
+          const mid = (lo + hi) / 2;
+          if (fn(_onArc(s0, s1, mid, vsAzimuth)) * fa > 0) lo = mid; else hi = mid;
+        }
+        return atMD(results, (lo + hi) / 2, vsAzimuth);
+      }
+      a = b; fa = fb;
+    }
+  }
+  return null;
 }
 
-/** Linearly interpolate azimuth with short-arc correction. */
-function _lerpAzi(a0, a1, t) {
-  let diff = ((a1 - a0 + 540) % 360) - 180; // shortest arc
-  return (a0 + t * diff + 360) % 360;
+/** Recover the VS azimuth from the stored vs = north·cos + east·sin (least squares). */
+function _vsAzimuthOf(results) {
+  let nn = 0, ee = 0, ne = 0, nv = 0, ev = 0;
+  for (const r of results) {
+    nn += r.north * r.north; ee += r.east * r.east; ne += r.north * r.east;
+    nv += r.north * r.vs;    ev += r.east * r.vs;
+  }
+  const det = nn * ee - ne * ne;
+  if (det > 1e-9 * (nn + ee) ** 2) {
+    return Math.atan2(nn * ev - ne * nv, ee * nv - ne * ev) / D2R$3;
+  }
+  // All stations on one horizontal line: match the farthest one
+  const far = results.reduce((m, r) => Math.hypot(r.north, r.east) > Math.hypot(m.north, m.east) ? r : m);
+  const h = Math.hypot(far.north, far.east);
+  if (h < MD_TOL) return 0;
+  const bearing = Math.atan2(far.east, far.north);
+  return (bearing + Math.acos(Math.max(-1, Math.min(1, far.vs / h)))) / D2R$3;
 }
 
 /**
@@ -374,12 +444,15 @@ class Survey {
    * @param {Object} [options]
    * @param {string} [options.name='Unnamed Well'] - Well name
    * @param {number} [options.vsAzimuth=0]         - Vertical section reference azimuth (°)
-   * @param {{ tvd?:number, north?:number, east?:number }} [options.origin] - Starting coords
+   * @param {{ tvd?:number, north?:number, east?:number }} [options.origin] - With `tvd`: the
+   *        position of the first station. Without it: the surface location; a survey that
+   *        starts below MD 0 is then tied in assuming a vertical station at MD 0.
    */
   constructor(options = {}) {
     this.name      = options.name      || 'Unnamed Well';
     this.vsAzimuth = options.vsAzimuth || 0;
-    this.origin    = options.origin    || { tvd: 0, north: 0, east: 0 };
+    this._defaultOrigin = { tvd: 0, north: 0, east: 0 };
+    this.origin    = options.origin    || this._defaultOrigin;
     this._stations = [];
     this._results  = [];
     this._dirty    = false;
@@ -393,11 +466,7 @@ class Survey {
    * @returns {Survey} this (chainable)
    */
   setStations(stations) {
-    this._stations = stations.map(s => ({
-      md:  +s.md,
-      inc: +s.inc,
-      azi: +s.azi
-    }));
+    this._stations = normalizeStations(stations);
     this._recompute();
     return this;
   }
@@ -410,7 +479,7 @@ class Survey {
    * @returns {Survey} this
    */
   addStation(md, inc, azi) {
-    this._stations.push({ md: +md, inc: +inc, azi: +azi });
+    this._stations = normalizeStations([...this._stations, { md, inc, azi }]);
     this._recompute();
     return this;
   }
@@ -418,8 +487,16 @@ class Survey {
   // ─────────────────────────── RECOMPUTE ───────────────────────────────
 
   _recompute() {
-    this._results = compute(this._stations, this.vsAzimuth, this.origin);
+    this._results = compute(this._stations, this.vsAzimuth, this._givenOrigin() || {});
     this._dirty   = false;
+  }
+
+  /** The origin the caller chose, or null while it is still the untouched default. */
+  _givenOrigin() {
+    if (this.origin !== this._defaultOrigin) return this.origin;
+    const { tvd, north, east } = this.origin;
+    if (!tvd && !north && !east) return null;
+    return tvd ? this.origin : { north, east };
   }
 
   // ──────────────────────────── ACCESSORS ──────────────────────────────
@@ -499,10 +576,12 @@ class Survey {
    * @returns {Object}
    */
   toJSON() {
+    const origin = this._givenOrigin();
     return {
+      welltraj: 2,                      // format version
       name: this.name,
       vsAzimuth: this.vsAzimuth,
-      origin: this.origin,
+      ...(origin ? { origin } : {}),
       stations: this._stations,
       results: this._results
     };
@@ -511,45 +590,61 @@ class Survey {
   // ─────────────────────────── STATIC FACTORIES ────────────────────────
 
   /**
-   * Create a Survey from a CSV string.
-   * Auto-detects column names (MD/INC/AZI or DEPTH/INCLINATION/AZIMUTH etc.)
+   * Create a Survey from a comma-, semicolon- or tab-separated string.
+   * Columns are found by name, e.g. MD / Measured Depth / Depth, INC / Inclination /
+   * Deviation, AZI / Azimuth. Units in brackets are ignored. A "Dip" column is not read
+   * as inclination. Rows with no numbers (such as a units row) are skipped; a row with
+   * only some of MD, INC and AZI is an error.
    * @param {string} text - CSV text
    * @param {Object} [options] - Same as constructor options
    * @returns {Survey}
    */
   static fromCSV(text, options = {}) {
-    const lines = text.trim().split(/\r?\n/);
+    const lines = text.replace(/^﻿/, '').trim().split(/\r?\n/);
     if (lines.length < 2) throw new Error('CSV must have header + at least one data row');
 
-    const sep = lines[0].includes('\t') ? '\t' : ',';
-    const headers = lines[0].split(sep).map(h => h.trim().toLowerCase());
+    const sep = lines[0].includes('\t') ? '\t' : lines[0].includes(';') ? ';' : ',';
+    const unquote = c => c.trim().replace(/^["']|["']$/g, '').trim();
+    const headers = lines[0].split(sep).map(unquote);
+    const keys = headers.map(h => h.toLowerCase().replace(/\(.*?\)|\[.*?\]/g, '').replace(/[^a-z]/g, ''));
 
-    const find = (...keys) => {
-      for (const k of keys) {
-        const i = headers.findIndex(h => h.includes(k));
+    const find = (aliases, prefixes) => {
+      for (const alias of aliases) {
+        const i = keys.indexOf(alias);
         if (i >= 0) return i;
       }
-      return -1;
+      return keys.findIndex(k => prefixes.some(p => k.startsWith(p)));
     };
 
-    const mdCol  = find('md', 'depth', 'measured');
-    const incCol = find('inc', 'inclination', 'incl', 'dip');
-    const aziCol = find('azi', 'azimuth', 'az', 'azim');
+    const mdCol = find(
+      ['md', 'measureddepth', 'measdepth', 'depthmd', 'mdm', 'mdft', 'depth', 'dept', 'depthm', 'depthft'],
+      ['measureddepth', 'measdepth']);
+    const incCol = find(
+      ['inc', 'incl', 'inclination', 'incdeg', 'incldeg', 'deviation', 'devi', 'dev'],
+      ['incl']);
+    const aziCol = find(
+      ['azi', 'azimuth', 'az', 'azim', 'azideg', 'azdeg', 'hazi', 'gridazimuth', 'direction'],
+      ['azim']);
 
     if (mdCol < 0 || incCol < 0 || aziCol < 0) {
       throw new Error(`Could not detect MD/INC/AZI columns. Found headers: ${headers.join(', ')}`);
     }
 
+    const toNumber = c => {
+      let v = unquote(c ?? '');
+      if (sep !== ',') v = v.replace(',', '.');
+      return v === '' ? NaN : Number(v);
+    };
     const stations = [];
     for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(sep).map(c => c.trim().replace(/^["']|["']$/g, ''));
-      const md  = parseFloat(cols[mdCol]);
-      const inc = parseFloat(cols[incCol]);
-      const azi = parseFloat(cols[aziCol]);
-      if (!isNaN(md) && !isNaN(inc) && !isNaN(azi)) {
-        stations.push({ md, inc, azi });
-      }
+      const cols = lines[i].split(sep);
+      const [md, inc, azi] = [mdCol, incCol, aziCol].map(c => toNumber(cols[c]));
+      const found = [md, inc, azi].filter(Number.isFinite).length;
+      if (found === 0) continue;
+      if (found < 3) throw new Error(`CSV line ${i + 1}: MD, INC or AZI is blank or not a number`);
+      stations.push({ md, inc, azi });
     }
+    if (stations.length === 0) throw new Error('CSV has no data rows');
 
     const s = new Survey(options);
     s.setStations(stations);
@@ -563,10 +658,17 @@ class Survey {
    * @returns {Survey}
    */
   static fromJSON(data, options = {}) {
-    const opts = Array.isArray(data)
-      ? options
-      : { name: data.name, vsAzimuth: data.vsAzimuth, origin: data.origin, ...options };
-    const stations = Array.isArray(data) ? data : data.stations;
+    const stations = Array.isArray(data) ? data : data?.stations;
+    if (!Array.isArray(stations)) throw new Error('Survey.fromJSON: no stations array found');
+    let opts = options;
+    if (!Array.isArray(data)) {
+      // welltraj 1.x wrote an all-zero origin by default. For a survey starting below
+      // MD 0 that is not a real position, so it is ignored.
+      const o = data.origin;
+      const placeholder = !data.welltraj && o && !o.tvd && !o.north && !o.east &&
+        Number(stations[0]?.md) > 0;
+      opts = { name: data.name, vsAzimuth: data.vsAzimuth, origin: placeholder ? undefined : o, ...options };
+    }
     const s = new Survey(opts);
     s.setStations(stations);
     return s;
@@ -575,9 +677,9 @@ class Survey {
 
 /**
  * @module TrajectoryDesigner
- * @description Generate a complete wellbore trajectory from high-level inputs:
+ * @description Generate a build-and-hold (J profile) trajectory from high-level inputs:
  * KOP, build rate, azimuth, and target (TVD + VS or TVD + N/E).
- * Solves the geometry automatically and returns a Survey.
+ * Solves the hold inclination exactly and returns a Survey that ends on the target.
  */
 
 
@@ -586,24 +688,25 @@ const R2D = 180 / Math.PI;
 
 /**
  * @typedef {Object} TrajectoryTarget
- * @property {number} tvd           - Target True Vertical Depth
- * @property {number} [vs]          - Target Vertical Section distance (preferred)
- * @property {number} [north]       - Target northing (alternative to vs)
- * @property {number} [east]        - Target easting (alternative to vs)
- * @property {number} [tolerance]   - Acceptable radius around target (default 10)
+ * @property {number} tvd            - Target True Vertical Depth
+ * @property {number} [vs]           - Horizontal distance to the target along the drilling azimuth
+ * @property {number} [north]        - Target northing (alternative to vs, used with east)
+ * @property {number} [east]         - Target easting
+ * @property {number} [tolerance=10] - Allowed sideways miss when an azimuth is also given
  */
 
 /**
  * @typedef {Object} TrajectoryDesignOptions
- * @property {number}   kop         - Kick-Off Point measured depth
- * @property {number}   azimuth     - Drilling azimuth (°)
- * @property {number}   buildRate   - Build rate (°/30m)
- * @property {number}   [maxInc=90] - Maximum inclination (°), default 90
- * @property {number}   [surfaceMD=0]
- * @property {number}   [mdStep=10] - MD increment for generated stations
+ * @property {number}   [kop=0]       - Kick-Off Point measured depth
+ * @property {number}   [azimuth]     - Drilling azimuth (°). Taken from target north/east when
+ *                                      omitted, otherwise 0
+ * @property {number}   [buildRate=3] - Build rate (°/30 units)
+ * @property {number}   [maxInc=90]   - Maximum inclination (°)
+ * @property {number}   [surfaceMD=0] - Measured depth at surface (TVD 0)
+ * @property {number}   [mdStep=10]   - MD increment for generated stations
  * @property {TrajectoryTarget} target
  * @property {string}   [name]
- * @property {number}   [vsAzimuth] - defaults to azimuth
+ * @property {number}   [vsAzimuth]   - defaults to the drilling azimuth
  */
 
 class TrajectoryDesigner {
@@ -612,152 +715,109 @@ class TrajectoryDesigner {
    */
   constructor(options = {}) {
     this.kop       = options.kop       ?? 0;
-    this.azimuth   = options.azimuth   ?? 0;
-    this.buildRate = options.buildRate ?? 3;       // °/30m
+    this.azimuth   = options.azimuth;
+    this.buildRate = options.buildRate ?? 3;
     this.maxInc    = options.maxInc    ?? 90;
     this.surfaceMD = options.surfaceMD ?? 0;
     this.mdStep    = options.mdStep    ?? 10;
     this.target    = options.target    ?? null;
     this.name      = options.name      ?? 'Designed Well';
-    this.vsAzimuth = options.vsAzimuth ?? this.azimuth;
+    this.vsAzimuth = options.vsAzimuth;
   }
 
   /**
-   * Solve the trajectory geometry and return a Survey.
-   * Profile: vertical → build → hold-or-drop → land at target
+   * Solve the geometry and return a Survey: vertical → build → hold to the target.
    * @returns {Survey}
+   * @throws {Error} when the target cannot be reached with these parameters
    */
   design() {
-    if (!this.target) throw new Error('TrajectoryDesigner: target is required');
-    const { tvd } = this.target;
+    const { azimuth, distance } = this._resolveDirection();
+    const { holdInc, holdLength } = this._solve(distance);
 
-    // Resolve target horizontal distance
-    const targetDist = this._resolveHorizontalDistance();
+    const buildLength = holdInc / this.buildRate * 30;
+    const endOfBuild = this.kop + buildLength;
+    const stations = [{ md: this.surfaceMD, inc: 0, azi: azimuth }];
+    const push = (md, inc) => {
+      if (md - stations[stations.length - 1].md > 1e-6) stations.push({ md, inc, azi: azimuth });
+    };
+    const section = (from, to, incAt) => {
+      const n = Math.ceil((to - from) / this.mdStep - 1e-9);
+      for (let i = 1; i <= n; i++) {
+        const md = i === n ? to : from + i * this.mdStep;
+        push(md, incAt(md));
+      }
+    };
 
-    // 1. Build section geometry
-    const buildRateRad = (this.buildRate / 30) * D2R$2;
-    const radius = buildRateRad > 0 ? 1 / buildRateRad : Infinity;
+    push(this.kop, 0);
+    if (buildLength > 1e-6) {
+      section(this.kop, endOfBuild, md => Math.min(holdInc, (md - this.kop) / buildLength * holdInc));
+    }
+    section(endOfBuild, endOfBuild + holdLength, () => holdInc);
 
-    // Hold inclination is the one that allows the well to reach target TVD/dist
-    // Solve: given KOP, build rate, target (dTVD, dHD), find hold angle.
-    tvd - this.kop * 0; // KOP is MD, need TVD at KOP
-
-    const stations = this._buildStations(targetDist, tvd, radius);
     const survey = new Survey({
       name: this.name,
-      vsAzimuth: this.vsAzimuth
+      vsAzimuth: this.vsAzimuth ?? azimuth,
+      origin: { tvd: 0, north: 0, east: 0 }
     });
     survey.setStations(stations);
     return survey;
   }
 
-  /** @private */
-  _resolveHorizontalDistance() {
-    const { vs, north, east } = this.target;
-    if (vs !== undefined) return vs;
-    if (north !== undefined && east !== undefined) {
-      return north * Math.cos(this.vsAzimuth * D2R$2) + east * Math.sin(this.vsAzimuth * D2R$2);
+  /** @private Drilling azimuth and horizontal distance to the target. */
+  _resolveDirection() {
+    if (!this.target) throw new Error('TrajectoryDesigner: target is required');
+    const { vs, north, east, tolerance = 10 } = this.target;
+    const given = this.azimuth === undefined ? undefined : normalizeAzimuth(this.azimuth);
+
+    if (vs !== undefined) {
+      if (!(Number.isFinite(vs) && vs >= 0)) throw new Error('TrajectoryDesigner: target.vs must be 0 or more');
+      return { azimuth: given ?? 0, distance: vs };
     }
-    return 0;
-  }
-
-  /** @private Build station array using build-hold-drop profile */
-  _buildStations(targetHD, targetTVD, radius) {
-    const step = this.mdStep;
-    const stations = [];
-
-    // Vertical section: surface → KOP
-    stations.push({ md: this.surfaceMD, inc: 0, azi: this.azimuth });
-    if (this.kop > this.surfaceMD) {
-      stations.push({ md: this.kop, inc: 0, azi: this.azimuth });
+    if (north === undefined && east === undefined) return { azimuth: given ?? 0, distance: 0 };
+    if (!Number.isFinite(north) || !Number.isFinite(east)) {
+      throw new Error('TrajectoryDesigner: give both target.north and target.east');
     }
 
-    // Solve for hold inclination
-    const holdInc = this._solveHoldInclination(targetHD, targetTVD, radius);
-    const clampedHoldInc = Math.min(holdInc, this.maxInc);
+    const horizontal = Math.hypot(north, east);
+    const bearing = horizontal > 1e-9 ? normalizeAzimuth(Math.atan2(east, north) * R2D) : (given ?? 0);
+    if (given === undefined) return { azimuth: bearing, distance: horizontal };
 
-    // Build section: KOP → EOB (End of Build)
-    const buildMD = clampedHoldInc / this.buildRate * 30; // MD to build from 0 to holdInc
-    const eobMD = this.kop + buildMD;
-
-    // Generate build stations
-    let md = this.kop + step;
-    while (md < eobMD) {
-      const inc = Math.min((md - this.kop) / buildMD * clampedHoldInc, clampedHoldInc);
-      stations.push({ md, inc, azi: this.azimuth });
-      md += step;
+    const along = north * Math.cos(given * D2R$2) + east * Math.sin(given * D2R$2);
+    const across = Math.abs(north * Math.sin(given * D2R$2) - east * Math.cos(given * D2R$2));
+    if (across > tolerance || along < -tolerance) {
+      throw new Error(`TrajectoryDesigner: azimuth ${given}° misses the target; the bearing to it is ${bearing.toFixed(2)}°`);
     }
-    stations.push({ md: eobMD, inc: clampedHoldInc, azi: this.azimuth });
-
-    // Compute TVD/HD at EOB using approximate integration
-    const eobTVD = this._tvdAtEOB(clampedHoldInc, buildMD);
-    const eobHD  = this._hdAtEOB(clampedHoldInc, buildMD, radius);
-
-    const remainTVD = targetTVD - eobTVD;
-    const remainHD  = targetHD  - eobHD;
-
-    if (remainTVD <= 0) {
-      // Target reached during build — just stop at EOB
-      return stations;
-    }
-
-    // Hold section: EOB → drop/land
-    // Check if we need a drop section to land horizontal
-    if (clampedHoldInc >= 85 && remainTVD > 0) {
-      // Horizontal well: hold to target
-      const holdMD = eobMD + remainHD / Math.sin(clampedHoldInc * D2R$2);
-      md = eobMD + step;
-      while (md < holdMD) {
-        stations.push({ md, inc: clampedHoldInc, azi: this.azimuth });
-        md += step;
-      }
-      stations.push({ md: holdMD, inc: clampedHoldInc, azi: this.azimuth });
-    } else {
-      // Slant well: hold at angle until target TVD
-      const holdMD = eobMD + remainTVD / Math.cos(clampedHoldInc * D2R$2);
-      md = eobMD + step;
-      while (md < holdMD) {
-        stations.push({ md, inc: clampedHoldInc, azi: this.azimuth });
-        md += step;
-      }
-      stations.push({ md: holdMD, inc: clampedHoldInc, azi: this.azimuth });
-    }
-
-    return stations;
-  }
-
-  /** Approximate TVD gained during build (arc of circle) */
-  _tvdAtEOB(holdInc, buildMD) {
-    // TVD = R * sin(holdInc) where R = buildMD / holdInc_rad
-    const holdRad = holdInc * D2R$2;
-    if (holdRad < 1e-10) return buildMD;
-    const R = buildMD / holdRad;
-    return R * Math.sin(holdRad);
-  }
-
-  /** Approximate horizontal distance gained during build */
-  _hdAtEOB(holdInc, buildMD, radius) {
-    const holdRad = holdInc * D2R$2;
-    if (holdRad < 1e-10) return 0;
-    const R = buildMD / holdRad;
-    return R * (1 - Math.cos(holdRad));
+    return { azimuth: given, distance: Math.max(0, along) };
   }
 
   /**
-   * Solve the hold inclination using geometric inversion.
-   * Given target (dTVD, dHD) from KOP, build rate, find hold angle.
-   * Uses Newton's method on the residual.
+   * @private
+   * Build radius R, then hold inclination θ and hold length L such that
+   *   horizontal = R(1 − cos θ) + L sin θ
+   *   vertical   = R sin θ + L cos θ      (below the kick-off point)
    */
-  _solveHoldInclination(targetHD, targetTVD, radius) {
-    // dTVD_total = dTVD_build + dTVD_hold
-    // dHD_total  = dHD_build  + dHD_hold
-    // dTVD_build = R*(1-cos(θ)), dHD_build = R*sin(θ) where R = 30/buildRate * R2D
-    // dTVD_hold  = D_hold * cos(θ)
-    // dHD_hold   = D_hold * sin(θ)
-    // Solve for θ: targetHD/targetTVD = tan(θ) at hold level (first-order approx)
+  _solve(horizontal) {
+    const tvd = this.target.tvd;
+    if (!(this.buildRate > 0)) throw new Error('TrajectoryDesigner: buildRate must be greater than 0');
+    if (!(this.mdStep > 0)) throw new Error('TrajectoryDesigner: mdStep must be greater than 0');
+    if (!(this.kop >= this.surfaceMD)) throw new Error('TrajectoryDesigner: kop cannot be above surfaceMD');
+    if (!Number.isFinite(tvd)) throw new Error('TrajectoryDesigner: target.tvd is required');
 
-    const holdInc = Math.atan2(targetHD, targetTVD) * R2D;
-    return Math.max(0, Math.min(holdInc, this.maxInc));
+    const vertical = tvd - (this.kop - this.surfaceMD);
+    if (!(vertical > 0)) throw new Error('TrajectoryDesigner: the target TVD must be deeper than the kick-off point');
+
+    const radius = 30 / (this.buildRate * D2R$2);
+    const reach = Math.hypot(radius - horizontal, vertical);
+    if (reach < radius - 1e-9) {
+      throw new Error('TrajectoryDesigner: the target cannot be reached; increase buildRate or use a shallower kop');
+    }
+    const theta = Math.atan2(vertical, radius - horizontal) - Math.acos(Math.min(1, radius / reach));
+    const holdInc = Math.max(0, theta * R2D);
+    if (holdInc > this.maxInc + 1e-6) {
+      throw new Error(`TrajectoryDesigner: the target needs ${holdInc.toFixed(2)}° inclination, above maxInc ${this.maxInc}°`);
+    }
+    const holdLength = Math.sqrt(Math.max(0, reach * reach - radius * radius));
+    return { holdInc, holdLength };
   }
 }
 
@@ -777,6 +837,8 @@ class TrajectoryDesigner {
  */
 
 
+const VERTICAL = 1e-6;   // inclination (°) below which the azimuth has no effect
+
 class SegmentBuilder {
   /**
    * @param {Object} [options]
@@ -785,54 +847,77 @@ class SegmentBuilder {
    * @param {number} [options.startMD=0]  - Starting MD
    */
   constructor(options = {}) {
-    this._azimuth = options.azimuth ?? 0;
-    this._mdStep  = options.mdStep  ?? 10;
+    this._mdStep = options.mdStep ?? 10;
+    if (!(this._mdStep > 0)) throw new Error('SegmentBuilder: mdStep must be greater than 0');
     this._stations = [];
     this._currentMD  = options.startMD ?? 0;
     this._currentInc = 0;
-    this._currentAzi = this._azimuth;
+    this._currentAzi = normalizeAzimuth(options.azimuth ?? 0);
 
     // Seed first station
-    this._push(this._currentMD, 0, this._azimuth);
+    this._push(this._currentMD, 0, this._currentAzi);
   }
 
   // ───────────────── Segment methods ─────────────────
 
   /**
-   * Drill vertically downward (inc = 0) for `length` MD units.
+   * Drill vertically for `length` MD units. The well must already be vertical.
    * @param {number} length - MD distance
    * @returns {SegmentBuilder}
    */
   vertical(length) {
-    if (this._currentInc !== 0) ;
-    const endMD = this._currentMD + length;
-    this._interpolate(endMD, 0, this._currentAzi);
-    return this;
+    if (this._currentInc > VERTICAL) {
+      throw new Error(`SegmentBuilder.vertical: the well is at ${this._currentInc}°; use drop(0, rate) first`);
+    }
+    return this.hold(length);
   }
 
   /**
-   * Build inclination from current angle to `targetInc` at `buildRate` (°/30m).
+   * Curve from the current orientation to `targetInc` (and `azimuth`, if given) along one
+   * circular arc whose dogleg severity equals `buildRate`. From vertical, the new azimuth
+   * applies from the kick-off point.
    * @param {number} targetInc  - Final inclination (°)
-   * @param {number} buildRate  - Build rate (°/30m)
-   * @param {number} [azimuth]  - Optional azimuth override
+   * @param {number} buildRate  - Dogleg severity of the arc (°/30 units)
+   * @param {number} [azimuth]  - Final azimuth (°)
    * @returns {SegmentBuilder}
    */
   build(targetInc, buildRate, azimuth) {
-    if (buildRate <= 0) throw new Error('SegmentBuilder.build: buildRate must be > 0');
-    const azi = azimuth ?? this._currentAzi;
-    const deltaInc = targetInc - this._currentInc;
-    if (Math.abs(deltaInc) < 0.001) return this;
-    const mdLength = Math.abs(deltaInc) / buildRate * 30;
-    const endMD = this._currentMD + mdLength;
-    this._interpolate(endMD, targetInc, azi);
+    if (!(buildRate > 0)) throw new Error('SegmentBuilder.build: buildRate must be > 0');
+    if (!(targetInc >= 0 && targetInc <= 180)) {
+      throw new Error('SegmentBuilder.build: targetInc must be within 0–180°');
+    }
+    const azi = azimuth === undefined ? this._currentAzi : normalizeAzimuth(azimuth);
+
+    if (this._currentInc <= VERTICAL) {
+      // A vertical station may take any azimuth without moving the path
+      this._currentAzi = azi;
+      this._stations[this._stations.length - 1].azi = azi;
+    }
+
+    const angle = dogleg(this._currentInc, this._currentAzi, targetInc, azi);
+    if (angle > 179) throw new Error('SegmentBuilder.build: the change of direction is too close to 180°');
+    if (angle >= 0.001) {
+      const start = this._currentMD;
+      const length = angle / buildRate * 30;
+      const t1 = tangent(this._currentInc, this._currentAzi), t2 = tangent(targetInc, azi);
+      const steps = Math.ceil(length / this._mdStep - 1e-9);
+      for (let i = 1; i < steps; i++) {
+        const o = orientation(slerp(t1, t2, i / steps), azi);
+        this._push(start + length * i / steps, o.inc, o.azi);
+      }
+      this._push(start + length, targetInc, azi);
+      this._currentMD = start + length;
+    }
+    this._currentInc = targetInc;
+    this._currentAzi = azi;
     return this;
   }
 
   /**
-   * Drop inclination from current angle to `targetInc` at `dropRate` (°/30m).
+   * Drop inclination from current angle to `targetInc` at `dropRate` (°/30 units).
    * Syntactic alias for build() with a decreasing inclination.
    * @param {number} targetInc  - Final inclination (°)
-   * @param {number} dropRate   - Drop rate (°/30m, positive value)
+   * @param {number} dropRate   - Drop rate (°/30 units, positive value)
    * @param {number} [azimuth]
    * @returns {SegmentBuilder}
    */
@@ -846,33 +931,38 @@ class SegmentBuilder {
    * @returns {SegmentBuilder}
    */
   hold(length) {
-    const endMD = this._currentMD + length;
-    this._interpolate(endMD, this._currentInc, this._currentAzi);
+    if (!(length >= 0)) throw new Error('SegmentBuilder: segment length must be 0 or more');
+    if (length === 0) return this;
+    const start = this._currentMD;
+    const steps = Math.ceil(length / this._mdStep - 1e-9);
+    for (let i = 1; i <= steps; i++) {
+      this._push(start + length * i / steps, this._currentInc, this._currentAzi);
+    }
+    this._currentMD = start + length;
     return this;
   }
 
   /**
-   * Turn azimuth from current to `targetAzi` while holding inclination.
+   * Turn azimuth from current to `targetAzi` (shortest way) while holding inclination.
+   * `turnRate` is the rate of azimuth change; the dogleg severity is lower, by roughly
+   * a factor sin(inclination).
    * @param {number} targetAzi  - Final azimuth (°)
-   * @param {number} turnRate   - Turn rate (°/30m)
+   * @param {number} turnRate   - Azimuth change (°/30 units)
    * @returns {SegmentBuilder}
    */
   turn(targetAzi, turnRate) {
-    if (turnRate <= 0) throw new Error('SegmentBuilder.turn: turnRate must be > 0');
-    const deltaAzi = _aziDelta(this._currentAzi, targetAzi);
-    const mdLength = Math.abs(deltaAzi) / turnRate * 30;
-    const endMD = this._currentMD + mdLength;
-
-    let md = this._currentMD + this._mdStep;
-    while (md < endMD) {
-      const t = (md - this._currentMD) / mdLength;
-      const azi = (this._currentAzi + t * deltaAzi + 360) % 360;
-      this._push(md, this._currentInc, azi);
-      md += this._mdStep;
+    if (!(turnRate > 0)) throw new Error('SegmentBuilder.turn: turnRate must be > 0');
+    const delta = _aziDelta(this._currentAzi, targetAzi);
+    if (Math.abs(delta) < 0.001) return this;
+    const start = this._currentMD;
+    const from = this._currentAzi;
+    const length = Math.abs(delta) / turnRate * 30;
+    const steps = Math.ceil(length / this._mdStep - 1e-9);
+    for (let i = 1; i <= steps; i++) {
+      this._push(start + length * i / steps, this._currentInc, from + delta * i / steps);
     }
-    this._push(endMD, this._currentInc, targetAzi);
-    this._currentMD  = endMD;
-    this._currentAzi = targetAzi;
+    this._currentMD  = start + length;
+    this._currentAzi = normalizeAzimuth(targetAzi);
     return this;
   }
 
@@ -884,11 +974,11 @@ class SegmentBuilder {
    * @returns {SegmentBuilder}
    */
   station(md, inc, azi) {
-    if (md <= this._currentMD) throw new Error('SegmentBuilder.station: MD must be increasing');
+    if (!(md > this._currentMD)) throw new Error('SegmentBuilder.station: MD must be increasing');
     this._push(md, inc, azi);
     this._currentMD  = md;
     this._currentInc = inc;
-    this._currentAzi = (azi + 360) % 360;
+    this._currentAzi = normalizeAzimuth(azi);
     return this;
   }
 
@@ -899,7 +989,7 @@ class SegmentBuilder {
    * @returns {Array<{md:number, inc:number, azi:number}>}
    */
   getStations() {
-    return [...this._stations];
+    return this._stations.map(s => ({ ...s }));
   }
 
   /**
@@ -916,38 +1006,334 @@ class SegmentBuilder {
   // ───────────────── Internal ─────────────────
 
   _push(md, inc, azi) {
-    this._stations.push({ md, inc: +inc.toFixed(6), azi: ((+azi) + 360) % 360 });
-  }
-
-  /** Generate interpolated stations from current position to [endMD, endInc, endAzi]. */
-  _interpolate(endMD, endInc, endAzi) {
-    const startMD  = this._currentMD;
-    const startInc = this._currentInc;
-    const startAzi = this._currentAzi;
-    const length   = endMD - startMD;
-
-    if (length <= 0) return;
-
-    const steps = Math.ceil(length / this._mdStep);
-    const actualStep = length / steps;
-
-    for (let i = 1; i <= steps; i++) {
-      const t = i / steps;
-      const md  = startMD + i * actualStep;
-      const inc = startInc + t * (endInc - startInc);
-      const azi = (startAzi + t * _aziDelta(startAzi, endAzi) + 360) % 360;
-      this._push(md, inc, azi);
-    }
-
-    this._currentMD  = endMD;
-    this._currentInc = endInc;
-    this._currentAzi = (endAzi + 360) % 360;
+    this._stations.push({ md, inc, azi: normalizeAzimuth(azi) });
   }
 }
 
 /** Shortest-arc azimuth delta (signed, -180 to +180). */
 function _aziDelta(from, to) {
-  return ((to - from + 540) % 360) - 180;
+  return ((((to - from + 180) % 360) + 360) % 360) - 180;
+}
+
+/**
+ * @module Closest
+ * @description Closest point of a trajectory to a position, searched along the whole
+ * path (not only at survey stations).
+ */
+
+
+/** Stations plus arc points no more than `spacing` of measured depth apart. */
+function densify(results, spacing) {
+  const out = [];
+  for (let i = 0; i < results.length; i++) {
+    if (i > 0) {
+      const a = results[i - 1], b = results[i];
+      const n = Math.ceil((b.md - a.md) / spacing);
+      for (let j = 1; j < n; j++) out.push(atMD(results, a.md + (b.md - a.md) * j / n));
+    }
+    out.push(results[i]);
+  }
+  return out;
+}
+
+/**
+ * Prepare a trajectory for repeated closest-point searches.
+ * @param {import('./MinCurvature.js').SurveyResult[]} results
+ * @param {number} [spacing=2] - measured-depth spacing of the search path
+ */
+function prepareTrajectory(results, spacing = 2) {
+  return { results, path: densify(results, spacing) };
+}
+
+/**
+ * @param {{ results:Array, path:Array }} trajectory - from prepareTrajectory()
+ * @param {{ north:number, east:number, tvd:number }} p
+ * @returns {{ md:number, distance:number, point:import('./MinCurvature.js').SurveyResult }}
+ */
+function closestOnTrajectory(trajectory, p) {
+  const { path, results } = trajectory;
+  let best = Infinity, bestMD = path[0].md;
+
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1], b = path[i];
+    const dn = b.north - a.north, de = b.east - a.east, dv = b.tvd - a.tvd;
+    const wn = p.north - a.north, we = p.east - a.east, wv = p.tvd - a.tvd;
+    const len2 = dn * dn + de * de + dv * dv;
+    let t = len2 > 0 ? (wn * dn + we * de + wv * dv) / len2 : 0;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const x = wn - t * dn, y = we - t * de, z = wv - t * dv;
+    const d2 = x * x + y * y + z * z;
+    if (d2 < best) { best = d2; bestMD = a.md + t * (b.md - a.md); }
+  }
+
+  const point = path.length > 1 ? atMD(results, bestMD) : { ...path[0] };
+  const distance = Math.hypot(point.north - p.north, point.east - p.east, point.tvd - p.tvd);
+  return { md: point.md, distance, point };
+}
+
+/**
+ * @module AntiCollision
+ * @description Anti-collision screening: closest approach between a design well and
+ * offset wells, separation factor, and a simplified positional uncertainty estimate.
+ *
+ *     SF = D / (rD + rO + k · (uD + uO))
+ *
+ *   D        centre-to-centre distance from a design-well point to the closest point
+ *            of the offset well
+ *   rD, rO   borehole radii
+ *   uD, uO   positional uncertainty radii (see uncertaintyRadius)
+ *   k        multiplier on the uncertainty radii
+ *
+ * This is a screening calculation. The uncertainty model is NOT the ISCWSA error
+ * model and the results are not verified against certified anti-collision software.
+ *
+ * Design and offset wells must share one coordinate system. Position each well with
+ * the Survey `origin` option. Defaults are in metres.
+ */
+
+
+const D2R$1 = Math.PI / 180;
+
+/**
+ * @typedef {Object} OffsetWell
+ * @property {string} name
+ * @property {import('../core/MinCurvature.js').SurveyResult[]} results - Survey.getAll()
+ * @property {number} [radius] - Borehole radius
+ */
+
+/**
+ * @typedef {Object} AntiCollisionOptions
+ * @property {number}  [designRadius=0.15]   - Design borehole radius
+ * @property {number}  [offsetRadius=0.15]   - Radius for offsets without their own `radius`
+ * @property {boolean} [useUncertainty=true] - Include the uncertainty radii in SF
+ * @property {number}  [k=1]                 - Multiplier on the uncertainty radii
+ * @property {{depthFactor?:number, incError?:number, aziError?:number}} [mwdErrors]
+ * @property {number}  [warningSF=1.5]       - Status WARNING below this SF
+ * @property {number}  [criticalSF=1]        - Status CRITICAL below this SF
+ * @property {number}  [designStep=5]        - MD spacing of evaluation points on the design well
+ * @property {number}  [pathStep=2]          - MD spacing of the offset search path
+ * @property {boolean} [useIscwsa]           - Deprecated. Forces uncertainty on and copies `sf`
+ *                                             to `sfIscwsa`.
+ */
+
+/**
+ * @typedef {Object} AntiCollisionRecord
+ * @property {number}  designMD    - Measured depth on the design well
+ * @property {number}  offsetMD    - Measured depth of the closest point on the offset well
+ * @property {number}  distance    - Centre-to-centre distance
+ * @property {number}  sf          - Separation factor
+ * @property {number}  uDesign     - Uncertainty radius at the design point (0 if not used)
+ * @property {number}  uOffset     - Uncertainty radius at the offset point (0 if not used)
+ * @property {'SAFE'|'WARNING'|'CRITICAL'} status
+ * @property {boolean} atOffsetEnd - The closest point is an end of the offset survey: the real
+ *                                   well may come closer outside the surveyed interval
+ * @property {boolean} isMinimum   - A local minimum of distance or SF
+ * @property {string}  wellName
+ */
+
+/**
+ * Screen the design well against every offset well.
+ *
+ * The design well is evaluated every `designStep` of measured depth and at each of its
+ * stations; the closest point is searched along the whole offset path; every local
+ * minimum of distance and of SF is then refined between the evaluation points.
+ * Nothing is extrapolated beyond a survey.
+ *
+ * @param {import('../core/Survey.js').Survey} designSurvey
+ * @param {OffsetWell[]} offsetWells
+ * @param {AntiCollisionOptions} [options]
+ * @returns {AntiCollisionRecord[]} grouped by offset well, in design-MD order
+ */
+function scanAntiCollision(designSurvey, offsetWells, options = {}) {
+  const p = _parameters(options);
+  const design = designSurvey.getAll();
+  if (design.length === 0) return [];
+  const mds = densify(design, p.designStep).map(r => r.md);
+
+  const records = [];
+  offsetWells.forEach((well, i) => {
+    const offset = _prepareOffset(well, i, p);
+    const evaluate = md => _evaluate(design, offset, md, p);
+    const samples = mds.map(evaluate);
+    const refined = [];
+
+    for (const key of ['distance', 'sf']) {
+      for (let j = 0; j < samples.length; j++) {
+        const here = samples[j][key];
+        const before = j > 0 ? samples[j - 1][key] : Infinity;
+        const after = j < samples.length - 1 ? samples[j + 1][key] : Infinity;
+        if (!(here <= before && here < after - 1e-9)) continue;   // ignore rounding noise
+        const found = _goldenMinimum(evaluate, key,
+          mds[Math.max(0, j - 1)], mds[Math.min(mds.length - 1, j + 1)]);
+        if (found[key] < here - 1e-9) { found.isMinimum = true; refined.push(found); }
+        else samples[j].isMinimum = true;
+      }
+    }
+
+    const all = samples.concat(refined).sort((a, b) => a.designMD - b.designMD);
+    for (const record of all) records.push(record);
+  });
+  return records;
+}
+
+/**
+ * The lowest separation factor between the design well and any offset.
+ * @param {import('../core/Survey.js').Survey} designSurvey
+ * @param {OffsetWell[]} offsetWells
+ * @param {AntiCollisionOptions} [options]
+ * @returns {{ sf:number, record:AntiCollisionRecord|null }}
+ */
+function minSeparationFactor(designSurvey, offsetWells, options = {}) {
+  let record = null;
+  for (const r of scanAntiCollision(designSurvey, offsetWells, options)) {
+    if (!record || r.sf < record.sf) record = r;
+  }
+  return { sf: record ? record.sf : Infinity, record };
+}
+
+/**
+ * Simplified positional uncertainty radius: root-sum-square of a depth term, an
+ * inclination term and an azimuth term, each growing with measured depth.
+ * This is NOT the ISCWSA error model.
+ *
+ * @param {{ md:number, inc:number }} result
+ * @param {Object} [errors]
+ * @param {number} [errors.depthFactor=0.0035] - Depth error per unit of MD
+ * @param {number} [errors.incError=0.2]       - Inclination error (°)
+ * @param {number} [errors.aziError=0.5]       - Azimuth error (°)
+ * @returns {number}
+ */
+function uncertaintyRadius(result, errors = {}) {
+  const { depthFactor = 0.0035, incError = 0.2, aziError = 0.5 } = errors;
+  const { md, inc } = result;
+  if (!Number.isFinite(md) || !Number.isFinite(inc)) {
+    throw new Error('uncertaintyRadius: result needs numeric md and inc');
+  }
+  return Math.hypot(
+    depthFactor * md,
+    incError * D2R$1 * md,
+    aziError * D2R$1 * md * Math.sin(inc * D2R$1)
+  );
+}
+
+/**
+ * Separation factor between two survey points (see the formula at the top of this module).
+ * @param {import('../core/MinCurvature.js').SurveyResult} a
+ * @param {import('../core/MinCurvature.js').SurveyResult} b
+ * @param {number} [radiusA=0.15]
+ * @param {number} [radiusB=0.15]
+ * @param {{ useUncertainty?:boolean, k?:number, mwdErrors?:Object }} [options]
+ * @returns {number}
+ */
+function separationFactor(a, b, radiusA = 0.15, radiusB = 0.15, options = {}) {
+  const { useUncertainty = true, k = 1, mwdErrors } = options;
+  const uncertainty = useUncertainty
+    ? k * (uncertaintyRadius(a, mwdErrors) + uncertaintyRadius(b, mwdErrors))
+    : 0;
+  const distance = Math.hypot(a.north - b.north, a.east - b.east, a.tvd - b.tvd);
+  return _ratio(distance, radiusA + radiusB + uncertainty);
+}
+
+/**
+ * Closest distance to each offset well at every design station.
+ * Records are per station; use scanAntiCollision() to find the true minima.
+ * @param {import('../core/Survey.js').Survey} designSurvey
+ * @param {OffsetWell[]} offsetWells
+ * @param {{ pathStep?:number }} [options]
+ * @returns {Array<{ md:number, distances:Object<string, number> }>}
+ */
+function distanceProfile(designSurvey, offsetWells, options = {}) {
+  const p = _parameters(options);
+  const used = new Set();
+  const offsets = offsetWells.map((well, i) => {
+    const offset = _prepareOffset(well, i, p);
+    let name = offset.name;
+    for (let n = 2; used.has(name); n++) name = `${offset.name} (${n})`;
+    used.add(name);
+    return { ...offset, name };
+  });
+
+  return designSurvey.getAll().map(r => ({
+    md: r.md,
+    distances: Object.fromEntries(
+      offsets.map(o => [o.name, closestOnTrajectory(o.trajectory, r).distance])
+    )
+  }));
+}
+
+// ─────────────────── Internal ───────────────────
+
+function _parameters(options) {
+  const p = {
+    designRadius: 0.15, offsetRadius: 0.15, useUncertainty: true, k: 1,
+    warningSF: 1.5, criticalSF: 1, designStep: 5, pathStep: 2,
+    ...options
+  };
+  if (p.useIscwsa) p.useUncertainty = true;
+  for (const key of ['designRadius', 'offsetRadius', 'k', 'warningSF', 'criticalSF']) {
+    if (!(Number.isFinite(p[key]) && p[key] >= 0)) {
+      throw new Error(`Anti-collision: ${key} must be a number of 0 or more`);
+    }
+  }
+  for (const key of ['designStep', 'pathStep']) {
+    if (!(Number.isFinite(p[key]) && p[key] > 0)) {
+      throw new Error(`Anti-collision: ${key} must be greater than 0`);
+    }
+  }
+  return p;
+}
+
+function _prepareOffset(well, index, p) {
+  const name = well?.name ?? `Offset ${index + 1}`;
+  const results = well?.results;
+  const complete = Array.isArray(results) && results.length > 0 && results.every(r =>
+    ['md', 'inc', 'azi', 'north', 'east', 'tvd'].every(key => Number.isFinite(r[key])));
+  // An offset that cannot be checked must never be skipped silently
+  if (!complete) {
+    throw new Error(`Anti-collision: offset "${name}" needs results with numeric md, inc, azi, north, east and tvd (use survey.getAll())`);
+  }
+  const radius = well.radius ?? p.offsetRadius;
+  if (!(Number.isFinite(radius) && radius >= 0)) {
+    throw new Error(`Anti-collision: offset "${name}" has an invalid radius`);
+  }
+  return { name, radius, trajectory: prepareTrajectory(results, p.pathStep) };
+}
+
+function _evaluate(design, offset, designMD, p) {
+  const d = atMD(design, designMD);
+  const c = closestOnTrajectory(offset.trajectory, d);
+  const uDesign = p.useUncertainty ? uncertaintyRadius(d, p.mwdErrors) : 0;
+  const uOffset = p.useUncertainty ? uncertaintyRadius(c.point, p.mwdErrors) : 0;
+  const sf = _ratio(c.distance, p.designRadius + offset.radius + p.k * (uDesign + uOffset));
+
+  const results = offset.trajectory.results;
+  const start = results[0].md, end = results[results.length - 1].md;
+  const atOffsetEnd = c.distance > 0 && (c.md >= end - 0.5 || (start > 0.5 && c.md <= start + 0.5));
+
+  const record = {
+    designMD: d.md, offsetMD: c.md, distance: c.distance, sf, uDesign, uOffset,
+    status: sf < p.criticalSF ? 'CRITICAL' : sf < p.warningSF ? 'WARNING' : 'SAFE',
+    atOffsetEnd, isMinimum: false, wellName: offset.name
+  };
+  if (p.useIscwsa) record.sfIscwsa = sf;
+  return record;
+}
+
+/** Golden-section search for the smallest record[key] between two design depths. */
+function _goldenMinimum(evaluate, key, lo, hi) {
+  const g = (Math.sqrt(5) - 1) / 2;
+  let a = lo, b = hi;
+  let c = evaluate(b - g * (b - a)), d = evaluate(a + g * (b - a));
+  for (let i = 0; i < 28; i++) {
+    if (c[key] < d[key]) { b = d.designMD; d = c; c = evaluate(b - g * (b - a)); }
+    else { a = c.designMD; c = d; d = evaluate(a + g * (b - a)); }
+  }
+  return c[key] < d[key] ? c : d;
+}
+
+function _ratio(distance, denominator) {
+  if (denominator > 0) return distance / denominator;
+  return distance > 0 ? Infinity : 0;
 }
 
 /**
@@ -963,7 +1349,8 @@ function _aziDelta(from, to) {
  * @property {import('../core/Survey.js').Survey} survey   - Computed survey
  * @property {number} md          - Total measured depth
  * @property {number} tortuosity  - Sum of dogleg angles (°)
- * @property {number} collision   - Collision risk score (0 = best, higher = worse)
+ * @property {number} collision   - Sum over offsets of 1 / minimum separation factor
+ *                                 (0 = no offsets, higher = worse)
  * @property {Object} params      - Design parameters that produced this candidate
  */
 
@@ -974,6 +1361,7 @@ function _aziDelta(from, to) {
  * @property {number[]} kopValues         - KOP depth samples to try
  * @property {number[]} [azimuthValues]   - Azimuth perturbations around base azimuth
  * @property {Array<import('../analysis/AntiCollision.js').OffsetWell>} [offsetWells]
+ * @property {import('../analysis/AntiCollision.js').AntiCollisionOptions} [antiCollision]
  * @property {number[]} [weights]         - Objective weights [wMD, wTortuosity, wCollision], default [1,1,1]
  */
 
@@ -985,8 +1373,9 @@ class Optimizer {
     this.baseOptions   = options.baseOptions   ?? {};
     this.buildRates    = options.buildRates    ?? [2, 3, 4, 5];
     this.kopValues     = options.kopValues     ?? [300, 500, 700, 1000];
-    this.azimuthValues = options.azimuthValues ?? [this.baseOptions.azimuth ?? 0];
+    this.azimuthValues = options.azimuthValues ?? [this.baseOptions.azimuth];
     this.offsetWells   = options.offsetWells   ?? [];
+    this.antiCollision = options.antiCollision ?? {};
     this.weights       = options.weights       ?? [1, 1, 1];
   }
 
@@ -996,7 +1385,10 @@ class Optimizer {
    */
   run() {
     const all = this._generateCandidates();
-    if (all.length === 0) throw new Error('Optimizer: no valid candidates generated');
+    if (all.length === 0) {
+      const reason = this._lastError ? `: ${this._lastError.message}` : '';
+      throw new Error(`Optimizer: no valid candidates generated${reason}`);
+    }
 
     const front = paretoFront(all);
     const knee  = selectKnee(front, this.weights);
@@ -1011,31 +1403,23 @@ class Optimizer {
     for (const kop of this.kopValues) {
       for (const buildRate of this.buildRates) {
         for (const azimuth of this.azimuthValues) {
+          let survey;
           try {
-            const opts = {
-              ...this.baseOptions,
-              kop,
-              buildRate,
-              azimuth,
-              vsAzimuth: this.baseOptions.vsAzimuth ?? azimuth
-            };
-            const designer = new TrajectoryDesigner(opts);
-            const survey = designer.design();
-            const stats = survey.stats();
-            if (!stats) continue;
-
-            const collision = this._collisionScore(survey);
-
-            candidates.push({
-              survey,
-              md:         stats.totalMD,
-              tortuosity: stats.totalTortuosity,
-              collision,
-              params: { kop, buildRate, azimuth }
-            });
-          } catch (_) {
-            // Skip invalid combinations silently
+            survey = new TrajectoryDesigner({ ...this.baseOptions, kop, buildRate, azimuth }).design();
+          } catch (error) {
+            this._lastError = error;   // this combination cannot reach the target
+            continue;
           }
+          const stats = survey.stats();
+          if (!stats) continue;
+
+          candidates.push({
+            survey,
+            md:         stats.totalMD,
+            tortuosity: stats.totalTortuosity,
+            collision:  this._collisionScore(survey),
+            params: { kop, buildRate, azimuth: azimuth ?? survey.get(0).azi }
+          });
         }
       }
     }
@@ -1043,18 +1427,12 @@ class Optimizer {
     return candidates;
   }
 
-  /** Collision risk: sum of (1/SF) for all offset wells across all survey stations. */
+  /** Collision risk: sum of 1 / minimum SF over the offset wells. */
   _collisionScore(survey) {
-    if (this.offsetWells.length === 0) return 0;
-    const results = survey.getAll();
-    let score = 0;
-    for (const r of results) {
-      for (const ow of this.offsetWells) {
-        const sf = _simpleSF(r, ow);
-        if (sf > 0) score += 1 / sf;
-      }
-    }
-    return score;
+    return this.offsetWells.reduce((score, well) => {
+      const { sf } = minSeparationFactor(survey, [well], this.antiCollision);
+      return score + 1 / Math.max(sf, 1e-6);
+    }, 0);
   }
 }
 
@@ -1113,41 +1491,14 @@ function _dominates(a, b) {
     (a.md < b.md || a.tortuosity < b.tortuosity || a.collision < b.collision);
 }
 
-function _simpleSF(r, ow) {
-  if (!ow || !ow.results || ow.results.length === 0) return Infinity;
-  let minDist = Infinity;
-  for (const or of ow.results) {
-    const dn = r.north - or.north;
-    const de = r.east  - or.east;
-    const dv = r.tvd   - or.tvd;
-    const d  = Math.sqrt(dn * dn + de * de + dv * dv);
-    if (d < minDist) minDist = d;
-  }
-  const r1 = ow.radius ?? 5;
-  const r2 = 5; // design well assumed radius
-  return minDist / (r1 + r2);
-}
-
 /**
  * @module Comparison
  * @description Survey vs plan comparison — quantify lateral, vertical, and
  * along-hole deviations between a measured survey and a planned trajectory.
  */
 
-/**
- * @typedef {Object} ComparisonResult
- * @property {number} md          - Measured depth of the survey station
- * @property {number} tvd         - TVD of the survey station
- * @property {number} leftRight   - Lateral offset relative to plan azimuth: + = right, − = left
- * @property {number} aboveBelow  - Vertical offset relative to plan: + = above, − = below
- * @property {number} aheadBehind - Along-hole offset in the plan azimuth direction: + = ahead, − = behind
- * @property {number} ctc         - Centre-to-centre 3D distance from plan
- * @property {number} horizontal  - Horizontal C-to-C distance
- * @property {import('../core/MinCurvature.js').SurveyResult} plan   - Interpolated plan point
- * @property {import('../core/MinCurvature.js').SurveyResult} actual - Actual survey station
- */
 
-const D2R$1 = Math.PI / 180;
+const D2R = Math.PI / 180;
 
 /**
  * Compare every station in `actual` against the corresponding point on `plan`.
@@ -1180,7 +1531,7 @@ function comparePoints(actual, plan) {
   const dv = actual.tvd   - plan.tvd;
 
   // Plan azimuth unit vector (horizontal)
-  const planAziRad = plan.azi * D2R$1;
+  const planAziRad = plan.azi * D2R;
   const ax = Math.sin(planAziRad);  // east component of plan direction
   const ay = Math.cos(planAziRad);  // north component of plan direction
 
@@ -1204,35 +1555,22 @@ function comparePoints(actual, plan) {
     ctc,
     horizontal,
     plan,
-    actual
+    actual,
+    extrapolated: Boolean(plan.extrapolated)
   };
 }
 
 /**
- * Find the closest point on the plan trajectory to a given 3D position.
+ * Find the closest point on the plan trajectory (anywhere along it, not only at
+ * stations) to a given 3D position.
  * @param {import('../core/Survey.js').Survey} planSurvey
  * @param {{ north:number, east:number, tvd:number }} point
  * @returns {{ md:number, distance:number, point: import('../core/MinCurvature.js').SurveyResult }}
  */
 function closestPlanPoint(planSurvey, point) {
   const planResults = planSurvey.getAll();
-  let minDist = Infinity;
-  let closestMD = planResults[0]?.md ?? 0;
-  let closestPt = planResults[0];
-
-  for (const r of planResults) {
-    const dn = point.north - r.north;
-    const de = point.east  - r.east;
-    const dv = point.tvd   - r.tvd;
-    const d  = Math.sqrt(dn * dn + de * de + dv * dv);
-    if (d < minDist) {
-      minDist = d;
-      closestMD = r.md;
-      closestPt = r;
-    }
-  }
-
-  return { md: closestMD, distance: minDist, point: closestPt };
+  if (planResults.length === 0) return { md: 0, distance: Infinity, point: undefined };
+  return closestOnTrajectory(prepareTrajectory(planResults), point);
 }
 
 /**
@@ -1252,171 +1590,6 @@ function landingAccuracy(actualSurvey, target) {
   const totalError = Math.sqrt(northError * northError + eastError * eastError + tvdError * tvdError);
 
   return { tvdError, northError, eastError, horizontalError, totalError };
-}
-
-/**
- * @module AntiCollision
- * @description Anti-collision analysis: separation factor calculation,
- * offset well scanning, and simplified ISCWSA MWD uncertainty ellipses.
- */
-
-const D2R = Math.PI / 180;
-
-/**
- * @typedef {Object} OffsetWell
- * @property {string}  [name]    - Offset well name
- * @property {Array<import('../core/MinCurvature.js').SurveyResult>} results - Computed survey
- * @property {number}  [radius]  - Physical wellbore radius (default 0.15 m)
- */
-
-/**
- * @typedef {Object} CollisionRecord
- * @property {number} designMD     - MD on design well
- * @property {number} offsetMD     - MD on offset well
- * @property {number} distance     - Centre-to-centre distance
- * @property {number} sf           - Separation factor (distance / sum-of-radii)
- * @property {number} [sfIscwsa]   - Separation factor using ISCWSA uncertainty ellipses
- * @property {string} [wellName]
- */
-
-/**
- * Scan one design survey against all offset wells and return a table of
- * closest-approach records (one per design station per offset well).
- *
- * @param {import('../core/Survey.js').Survey} designSurvey
- * @param {OffsetWell[]} offsetWells
- * @param {Object}  [options]
- * @param {boolean} [options.useIscwsa=false]  - Include ISCWSA uncertainty SF
- * @param {Object}  [options.mwdErrors]        - MWD error model parameters
- * @returns {CollisionRecord[]}
- */
-function scanAntiCollision(designSurvey, offsetWells, options = {}) {
-  const { useIscwsa = false, mwdErrors } = options;
-  const designResults = designSurvey.getAll();
-  const records = [];
-
-  for (const ow of offsetWells) {
-    const owRadius = ow.radius ?? 0.15;
-
-    for (const dr of designResults) {
-      let minDist = Infinity;
-      let minOffMD = null;
-
-      for (const or of ow.results) {
-        const d = _dist3D(dr, or);
-        if (d < minDist) { minDist = d; minOffMD = or.md; }
-      }
-
-      if (minOffMD === null) continue;
-
-      const designRadius = 0.15;
-      const sf = minDist / (designRadius + owRadius);
-
-      const record = {
-        designMD:  dr.md,
-        offsetMD:  minOffMD,
-        distance:  minDist,
-        sf,
-        wellName: ow.name
-      };
-
-      if (useIscwsa) {
-        const designR = uncertaintyRadius(dr, mwdErrors);
-        const offsetR = uncertaintyRadius(ow.results.find(r => r.md === minOffMD) ?? ow.results[0], mwdErrors);
-        record.sfIscwsa = minDist / (designR + offsetR);
-      }
-
-      records.push(record);
-    }
-  }
-
-  return records;
-}
-
-/**
- * Find the minimum separation factor between a design well and all offsets.
- * @param {import('../core/Survey.js').Survey} designSurvey
- * @param {OffsetWell[]} offsetWells
- * @returns {{ sf: number, record: CollisionRecord } | null}
- */
-function minSeparationFactor(designSurvey, offsetWells) {
-  const records = scanAntiCollision(designSurvey, offsetWells);
-  if (records.length === 0) return null;
-  const min = records.reduce((best, r) => r.sf < best.sf ? r : best);
-  return { sf: min.sf, record: min };
-}
-
-/**
- * Simplified ISCWSA MWD uncertainty model (3-term: depth, inclination, azimuth).
- * Returns the 1-sigma position uncertainty radius at a survey station.
- *
- * @param {import('../core/MinCurvature.js').SurveyResult} result
- * @param {Object} [errors]
- * @param {number} [errors.depthFactor=0.0035]  - Depth error coefficient (m/m)
- * @param {number} [errors.incError=0.2]         - Inclination error (°)
- * @param {number} [errors.aziError=0.5]         - Azimuth error (°)
- * @returns {number} Position uncertainty radius (m, 1-sigma)
- */
-function uncertaintyRadius(result, errors = {}) {
-  const { depthFactor = 0.0035, incError = 0.2, aziError = 0.5 } = errors;
-  const { md, inc } = result;
-
-  // Depth uncertainty component (along wellbore, projected to position)
-  const dDepth = depthFactor * md;
-
-  // Inclination uncertainty component (lateral, °→rad)
-  const dInc = (incError * D2R) * md;
-
-  // Azimuth uncertainty component (lateral, decreases at low inclinations)
-  const dAzi = (aziError * D2R) * md * Math.sin(inc * D2R);
-
-  // Combine as RSS (root-sum-of-squares)
-  return Math.sqrt(dDepth * dDepth + dInc * dInc + dAzi * dAzi);
-}
-
-/**
- * Compute separation factor between two specific survey points.
- * @param {import('../core/MinCurvature.js').SurveyResult} a
- * @param {import('../core/MinCurvature.js').SurveyResult} b
- * @param {number} [ra=0.15] - Radius of well a (m)
- * @param {number} [rb=0.15] - Radius of well b (m)
- * @returns {number} Separation factor
- */
-function separationFactor(a, b, ra = 0.15, rb = 0.15) {
-  const d = _dist3D(a, b);
-  return d / (ra + rb);
-}
-
-/**
- * Build a "spider plot" dataset: distance from design well to each offset well
- * at every design MD, for all offset wells simultaneously.
- * @param {import('../core/Survey.js').Survey} designSurvey
- * @param {OffsetWell[]} offsetWells
- * @returns {Array<{ md:number, distances: Object<string,number> }>}
- */
-function distanceProfile(designSurvey, offsetWells) {
-  const designResults = designSurvey.getAll();
-  return designResults.map(dr => {
-    const distances = {};
-    for (const ow of offsetWells) {
-      let minDist = Infinity;
-      for (const or of ow.results) {
-        const d = _dist3D(dr, or);
-        if (d < minDist) minDist = d;
-      }
-      distances[ow.name ?? 'offset'] = minDist;
-    }
-    return { md: dr.md, distances };
-  });
-}
-
-// ─────────────────── Internal ───────────────────
-
-function _dist3D(a, b) {
-  const dn = a.north - b.north;
-  const de = a.east  - b.east;
-  const dv = a.tvd   - b.tvd;
-  return Math.sqrt(dn * dn + de * de + dv * dv);
 }
 
 /**
@@ -1440,12 +1613,12 @@ function _dist3D(a, b) {
  * @property {number}  [maxDLS]          - Max dogleg severity (°/30m), default none
  * @property {number}  [maxInc]          - Max inclination (°), default 90
  * @property {number}  [minInc]          - Min inclination (°), default 0
- * @property {number}  [maxBuildRate]    - Max build rate (°/30m), alias for maxDLS during build
- * @property {number}  [maxDropRate]     - Max drop rate (°/30m)
+ * @property {number}  [maxBuildRate]    - Max rate of inclination increase (°/30m)
+ * @property {number}  [maxDropRate]     - Max rate of inclination decrease (°/30m)
  * @property {number}  [maxMD]           - Max allowed measured depth
  * @property {number}  [targetTVD]       - Expected target TVD
- * @property {number}  [targetNorth]     - Expected target northing
- * @property {number}  [targetEast]      - Expected target easting
+ * @property {number}  [targetNorth]     - Expected target northing. With neither northing nor
+ * @property {number}  [targetEast]      -   easting, only the TVD of the last station is checked
  * @property {number}  [targetTolerance] - Acceptable miss distance (default 10)
  * @property {number}  [warnDLS]         - Warning threshold for DLS
  */
@@ -1465,18 +1638,19 @@ function validate(survey, constraints = {}) {
   const {
     maxDLS, warnDLS, maxInc = 90, minInc = 0,
     maxBuildRate, maxDropRate, maxMD,
-    targetTVD, targetNorth = 0, targetEast = 0, targetTolerance = 10
+    targetTVD, targetNorth, targetEast, targetTolerance = 10
   } = constraints;
+  const EPS = 1e-6;   // ignore floating-point noise on a value sitting exactly on a limit
 
   for (const r of results) {
     // DLS check
-    if (maxDLS !== undefined && r.dls > maxDLS) {
+    if (maxDLS !== undefined && r.dls > maxDLS + EPS) {
       violations.push({
         type: 'MAX_DLS', severity: 'error',
         message: `DLS ${r.dls.toFixed(2)}°/30m exceeds limit of ${maxDLS}°/30m`,
         md: r.md, value: r.dls, limit: maxDLS
       });
-    } else if (warnDLS !== undefined && r.dls > warnDLS) {
+    } else if (warnDLS !== undefined && r.dls > warnDLS + EPS) {
       violations.push({
         type: 'WARN_DLS', severity: 'warning',
         message: `DLS ${r.dls.toFixed(2)}°/30m exceeds warning threshold of ${warnDLS}°/30m`,
@@ -1485,14 +1659,14 @@ function validate(survey, constraints = {}) {
     }
 
     // Inclination checks
-    if (r.inc > maxInc) {
+    if (r.inc > maxInc + EPS) {
       violations.push({
         type: 'MAX_INC', severity: 'error',
         message: `Inclination ${r.inc.toFixed(2)}° exceeds maximum of ${maxInc}°`,
         md: r.md, value: r.inc, limit: maxInc
       });
     }
-    if (r.inc < minInc) {
+    if (r.inc < minInc - EPS) {
       violations.push({
         type: 'MIN_INC', severity: 'error',
         message: `Inclination ${r.inc.toFixed(2)}° below minimum of ${minInc}°`,
@@ -1513,27 +1687,25 @@ function validate(survey, constraints = {}) {
     }
   }
 
-  // Build/drop rate checks (per-segment)
-  const effMaxBuild = maxBuildRate ?? maxDLS;
-  const effMaxDrop  = maxDropRate  ?? maxDLS;
-
-  if (effMaxBuild !== undefined || effMaxDrop !== undefined) {
+  // Build/drop rate checks (per segment, inclination change only)
+  if (maxBuildRate !== undefined || maxDropRate !== undefined) {
     for (let i = 1; i < results.length; i++) {
       const r0 = results[i - 1], r1 = results[i];
-      const deltaInc = r1.inc - r0.inc;
+      if (!(r1.md > r0.md)) continue;
+      const rate = (r1.inc - r0.inc) / (r1.md - r0.md) * 30;
 
-      if (deltaInc > 0 && effMaxBuild !== undefined && r1.dls > effMaxBuild) {
+      if (maxBuildRate !== undefined && rate > maxBuildRate + EPS) {
         violations.push({
           type: 'MAX_BUILD_RATE', severity: 'error',
-          message: `Build rate ${r1.dls.toFixed(2)}°/30m exceeds limit of ${effMaxBuild}°/30m at MD ${r1.md}`,
-          md: r1.md, value: r1.dls, limit: effMaxBuild
+          message: `Build rate ${rate.toFixed(2)}°/30m exceeds limit of ${maxBuildRate}°/30m at MD ${r1.md}`,
+          md: r1.md, value: rate, limit: maxBuildRate
         });
       }
-      if (deltaInc < 0 && effMaxDrop !== undefined && r1.dls > effMaxDrop) {
+      if (maxDropRate !== undefined && -rate > maxDropRate + EPS) {
         violations.push({
           type: 'MAX_DROP_RATE', severity: 'error',
-          message: `Drop rate ${r1.dls.toFixed(2)}°/30m exceeds limit of ${effMaxDrop}°/30m at MD ${r1.md}`,
-          md: r1.md, value: r1.dls, limit: effMaxDrop
+          message: `Drop rate ${(-rate).toFixed(2)}°/30m exceeds limit of ${maxDropRate}°/30m at MD ${r1.md}`,
+          md: r1.md, value: -rate, limit: maxDropRate
         });
       }
     }
@@ -1542,16 +1714,16 @@ function validate(survey, constraints = {}) {
   // Landing target check
   if (targetTVD !== undefined) {
     const last = results[results.length - 1];
-    const dn = last.north - targetNorth;
-    const de = last.east  - targetEast;
-    const dv = last.tvd   - targetTVD;
-    const miss3D = Math.sqrt(dn * dn + de * de + dv * dv);
+    const horizontal = targetNorth !== undefined || targetEast !== undefined;
+    const dn = horizontal ? last.north - (targetNorth ?? 0) : 0;
+    const de = horizontal ? last.east  - (targetEast  ?? 0) : 0;
+    const miss = Math.hypot(dn, de, last.tvd - targetTVD);
 
-    if (miss3D > targetTolerance) {
+    if (miss > targetTolerance) {
       violations.push({
         type: 'TARGET_MISS', severity: 'error',
-        message: `Well TD misses target by ${miss3D.toFixed(1)} (tolerance: ${targetTolerance})`,
-        md: last.md, value: miss3D, limit: targetTolerance
+        message: `Well TD misses target by ${miss.toFixed(1)} (tolerance: ${targetTolerance})`,
+        md: last.md, value: miss, limit: targetTolerance
       });
     }
   }
@@ -1616,8 +1788,8 @@ function parse(input, options = {}) {
  * Parse CSV text into a Survey.
  * Accepts comma or tab-separated, auto-detects column names.
  * Supported column aliases:
- *   MD:  "md", "depth", "measured depth", "measdepth", "measureddepth"
- *   INC: "inc", "inclination", "incl", "dip", "deviation"
+ *   MD:  "md", "measured depth", "measdepth", "depth"
+ *   INC: "inc", "inclination", "incl", "deviation"
  *   AZI: "azi", "azimuth", "az", "azim", "direction"
  *
  * @param {string} text
@@ -1656,17 +1828,23 @@ function parseLAS(text, options = {}) {
   const curveNames = [];
   let inCurve = false, inData = false;
   const dataLines = [];
+  let nullValue = -999.25;
+  let inWell = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed.startsWith('#')) continue;
 
-    if (trimmed.startsWith('~W')) { inCurve = false; inData = false; continue; }
-    if (trimmed.startsWith('~C')) { inCurve = true;  inData = false; continue; }
-    if (trimmed.startsWith('~A')) { inCurve = false; inData = true;  continue; }
-    if (trimmed.startsWith('~')) { inCurve = false;  inData = false; continue; }
+    if (trimmed.startsWith('~')) {
+      const section = trimmed.charAt(1).toUpperCase();
+      inWell = section === 'W'; inCurve = section === 'C'; inData = section === 'A';
+      continue;
+    }
 
-    if (inCurve) {
+    if (inWell) {
+      const match = trimmed.match(/^NULL\s*\.\S*\s+(-?[\d.]+)/i);
+      if (match) nullValue = Number(match[1]);
+    } else if (inCurve) {
       const name = trimmed.split(/[\s.]/)[0].toUpperCase();
       if (name) curveNames.push(name);
     } else if (inData) {
@@ -1676,17 +1854,20 @@ function parseLAS(text, options = {}) {
 
   if (curveNames.length === 0) throw new Error('parseLAS: no curve names found in ~Curves section');
 
+  // Exact mnemonics first, then names starting with them. DIP is not inclination.
   const find = (...keys) => {
-    for (const k of keys) {
-      const i = curveNames.findIndex(n => n.includes(k));
-      if (i >= 0) return i;
+    for (const matches of [(n, k) => n === k, (n, k) => k.length > 2 && n.startsWith(k)]) {
+      for (const k of keys) {
+        const i = curveNames.findIndex(n => matches(n, k));
+        if (i >= 0) return i;
+      }
     }
     return -1;
   };
 
   const mdIdx  = find('DEPT', 'DEPTH', 'MD');
-  const incIdx = find('INC', 'INCL', 'DIP', 'DEV');
-  const aziIdx = find('AZI', 'AZIM', 'AZ', 'DIR');
+  const incIdx = find('INC', 'INCL', 'DEVI', 'DEV');
+  const aziIdx = find('AZI', 'AZIM', 'AZ', 'HAZI', 'DIR');
 
   if (mdIdx < 0 || incIdx < 0 || aziIdx < 0) {
     throw new Error(`parseLAS: could not find MD/INC/AZI curves. Found: ${curveNames.join(', ')}`);
@@ -1695,12 +1876,15 @@ function parseLAS(text, options = {}) {
   const stations = [];
   for (const line of dataLines) {
     const cols = line.trim().split(/\s+/);
-    const md  = parseFloat(cols[mdIdx]);
-    const inc = parseFloat(cols[incIdx]);
-    const azi = parseFloat(cols[aziIdx]);
-    if (!isNaN(md) && !isNaN(inc) && !isNaN(azi)) {
-      stations.push({ md, inc, azi });
+    const [md, inc, azi] = [mdIdx, incIdx, aziIdx].map(i => {
+      const v = Number(cols[i] ?? NaN);
+      return Math.abs(v - nullValue) < 1e-6 ? NaN : v;
+    });
+    if (!Number.isFinite(md) || (!Number.isFinite(inc) && !Number.isFinite(azi))) continue;
+    if (!Number.isFinite(inc) || !Number.isFinite(azi)) {
+      throw new Error(`parseLAS: inclination or azimuth is missing at depth ${md}`);
     }
+    stations.push({ md, inc, azi });
   }
 
   if (stations.length === 0) throw new Error('parseLAS: no valid data rows found');
@@ -1711,8 +1895,8 @@ function parseLAS(text, options = {}) {
 }
 
 /**
- * Parse a Landmark WITSML-style tab-delimited survey export.
- * This is a thin wrapper around parseCSV with tab-separated detection already handled.
+ * Parse a tab-delimited survey export. This is the same reader as parseCSV;
+ * it does not read WITSML XML.
  * @param {string} text
  * @param {Object} [options]
  * @returns {Survey}
@@ -1858,12 +2042,8 @@ function comparisonTable(comparisons, options = {}) {
  */
 function jsonReport(survey) {
   return {
-    name:      survey.name,
-    vsAzimuth: survey.vsAzimuth,
-    origin:    survey.origin,
-    stats:     survey.stats(),
-    stations:  survey.getStations(),
-    results:   survey.getAll()
+    ...survey.toJSON(),
+    stats: survey.stats()
   };
 }
 

@@ -32,8 +32,8 @@ export function parse(input, options = {}) {
  * Parse CSV text into a Survey.
  * Accepts comma or tab-separated, auto-detects column names.
  * Supported column aliases:
- *   MD:  "md", "depth", "measured depth", "measdepth", "measureddepth"
- *   INC: "inc", "inclination", "incl", "dip", "deviation"
+ *   MD:  "md", "measured depth", "measdepth", "depth"
+ *   INC: "inc", "inclination", "incl", "deviation"
  *   AZI: "azi", "azimuth", "az", "azim", "direction"
  *
  * @param {string} text
@@ -72,18 +72,23 @@ export function parseLAS(text, options = {}) {
   const curveNames = [];
   let inCurve = false, inData = false;
   const dataLines = [];
-  const wellMeta = {};
+  let nullValue = -999.25;
+  let inWell = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed.startsWith('#')) continue;
 
-    if (trimmed.startsWith('~W')) { inCurve = false; inData = false; continue; }
-    if (trimmed.startsWith('~C')) { inCurve = true;  inData = false; continue; }
-    if (trimmed.startsWith('~A')) { inCurve = false; inData = true;  continue; }
-    if (trimmed.startsWith('~')) { inCurve = false;  inData = false; continue; }
+    if (trimmed.startsWith('~')) {
+      const section = trimmed.charAt(1).toUpperCase();
+      inWell = section === 'W'; inCurve = section === 'C'; inData = section === 'A';
+      continue;
+    }
 
-    if (inCurve) {
+    if (inWell) {
+      const match = trimmed.match(/^NULL\s*\.\S*\s+(-?[\d.]+)/i);
+      if (match) nullValue = Number(match[1]);
+    } else if (inCurve) {
       const name = trimmed.split(/[\s.]/)[0].toUpperCase();
       if (name) curveNames.push(name);
     } else if (inData) {
@@ -93,17 +98,20 @@ export function parseLAS(text, options = {}) {
 
   if (curveNames.length === 0) throw new Error('parseLAS: no curve names found in ~Curves section');
 
+  // Exact mnemonics first, then names starting with them. DIP is not inclination.
   const find = (...keys) => {
-    for (const k of keys) {
-      const i = curveNames.findIndex(n => n.includes(k));
-      if (i >= 0) return i;
+    for (const matches of [(n, k) => n === k, (n, k) => k.length > 2 && n.startsWith(k)]) {
+      for (const k of keys) {
+        const i = curveNames.findIndex(n => matches(n, k));
+        if (i >= 0) return i;
+      }
     }
     return -1;
   };
 
   const mdIdx  = find('DEPT', 'DEPTH', 'MD');
-  const incIdx = find('INC', 'INCL', 'DIP', 'DEV');
-  const aziIdx = find('AZI', 'AZIM', 'AZ', 'DIR');
+  const incIdx = find('INC', 'INCL', 'DEVI', 'DEV');
+  const aziIdx = find('AZI', 'AZIM', 'AZ', 'HAZI', 'DIR');
 
   if (mdIdx < 0 || incIdx < 0 || aziIdx < 0) {
     throw new Error(`parseLAS: could not find MD/INC/AZI curves. Found: ${curveNames.join(', ')}`);
@@ -112,12 +120,15 @@ export function parseLAS(text, options = {}) {
   const stations = [];
   for (const line of dataLines) {
     const cols = line.trim().split(/\s+/);
-    const md  = parseFloat(cols[mdIdx]);
-    const inc = parseFloat(cols[incIdx]);
-    const azi = parseFloat(cols[aziIdx]);
-    if (!isNaN(md) && !isNaN(inc) && !isNaN(azi)) {
-      stations.push({ md, inc, azi });
+    const [md, inc, azi] = [mdIdx, incIdx, aziIdx].map(i => {
+      const v = Number(cols[i] ?? NaN);
+      return Math.abs(v - nullValue) < 1e-6 ? NaN : v;
+    });
+    if (!Number.isFinite(md) || (!Number.isFinite(inc) && !Number.isFinite(azi))) continue;
+    if (!Number.isFinite(inc) || !Number.isFinite(azi)) {
+      throw new Error(`parseLAS: inclination or azimuth is missing at depth ${md}`);
     }
+    stations.push({ md, inc, azi });
   }
 
   if (stations.length === 0) throw new Error('parseLAS: no valid data rows found');
@@ -128,8 +139,8 @@ export function parseLAS(text, options = {}) {
 }
 
 /**
- * Parse a Landmark WITSML-style tab-delimited survey export.
- * This is a thin wrapper around parseCSV with tab-separated detection already handled.
+ * Parse a tab-delimited survey export. This is the same reader as parseCSV;
+ * it does not read WITSML XML.
  * @param {string} text
  * @param {Object} [options]
  * @returns {Survey}

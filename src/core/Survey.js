@@ -4,7 +4,7 @@
  * Wraps raw station data, computes derived quantities, and exposes interpolation.
  */
 
-import { compute, stats as mcStats } from './MinCurvature.js';
+import { compute, normalizeStations, stats as mcStats } from './MinCurvature.js';
 import { atMD, atTVD, atVS } from './Interpolation.js';
 
 /**
@@ -26,12 +26,15 @@ export class Survey {
    * @param {Object} [options]
    * @param {string} [options.name='Unnamed Well'] - Well name
    * @param {number} [options.vsAzimuth=0]         - Vertical section reference azimuth (°)
-   * @param {{ tvd?:number, north?:number, east?:number }} [options.origin] - Starting coords
+   * @param {{ tvd?:number, north?:number, east?:number }} [options.origin] - With `tvd`: the
+   *        position of the first station. Without it: the surface location; a survey that
+   *        starts below MD 0 is then tied in assuming a vertical station at MD 0.
    */
   constructor(options = {}) {
     this.name      = options.name      || 'Unnamed Well';
     this.vsAzimuth = options.vsAzimuth || 0;
-    this.origin    = options.origin    || { tvd: 0, north: 0, east: 0 };
+    this._defaultOrigin = { tvd: 0, north: 0, east: 0 };
+    this.origin    = options.origin    || this._defaultOrigin;
     this._stations = [];
     this._results  = [];
     this._dirty    = false;
@@ -45,11 +48,7 @@ export class Survey {
    * @returns {Survey} this (chainable)
    */
   setStations(stations) {
-    this._stations = stations.map(s => ({
-      md:  +s.md,
-      inc: +s.inc,
-      azi: +s.azi
-    }));
+    this._stations = normalizeStations(stations);
     this._recompute();
     return this;
   }
@@ -62,7 +61,7 @@ export class Survey {
    * @returns {Survey} this
    */
   addStation(md, inc, azi) {
-    this._stations.push({ md: +md, inc: +inc, azi: +azi });
+    this._stations = normalizeStations([...this._stations, { md, inc, azi }]);
     this._recompute();
     return this;
   }
@@ -70,8 +69,16 @@ export class Survey {
   // ─────────────────────────── RECOMPUTE ───────────────────────────────
 
   _recompute() {
-    this._results = compute(this._stations, this.vsAzimuth, this.origin);
+    this._results = compute(this._stations, this.vsAzimuth, this._givenOrigin() || {});
     this._dirty   = false;
+  }
+
+  /** The origin the caller chose, or null while it is still the untouched default. */
+  _givenOrigin() {
+    if (this.origin !== this._defaultOrigin) return this.origin;
+    const { tvd, north, east } = this.origin;
+    if (!tvd && !north && !east) return null;
+    return tvd ? this.origin : { north, east };
   }
 
   // ──────────────────────────── ACCESSORS ──────────────────────────────
@@ -151,10 +158,12 @@ export class Survey {
    * @returns {Object}
    */
   toJSON() {
+    const origin = this._givenOrigin();
     return {
+      welltraj: 2,                      // format version
       name: this.name,
       vsAzimuth: this.vsAzimuth,
-      origin: this.origin,
+      ...(origin ? { origin } : {}),
       stations: this._stations,
       results: this._results
     };
@@ -163,45 +172,61 @@ export class Survey {
   // ─────────────────────────── STATIC FACTORIES ────────────────────────
 
   /**
-   * Create a Survey from a CSV string.
-   * Auto-detects column names (MD/INC/AZI or DEPTH/INCLINATION/AZIMUTH etc.)
+   * Create a Survey from a comma-, semicolon- or tab-separated string.
+   * Columns are found by name, e.g. MD / Measured Depth / Depth, INC / Inclination /
+   * Deviation, AZI / Azimuth. Units in brackets are ignored. A "Dip" column is not read
+   * as inclination. Rows with no numbers (such as a units row) are skipped; a row with
+   * only some of MD, INC and AZI is an error.
    * @param {string} text - CSV text
    * @param {Object} [options] - Same as constructor options
    * @returns {Survey}
    */
   static fromCSV(text, options = {}) {
-    const lines = text.trim().split(/\r?\n/);
+    const lines = text.replace(/^﻿/, '').trim().split(/\r?\n/);
     if (lines.length < 2) throw new Error('CSV must have header + at least one data row');
 
-    const sep = lines[0].includes('\t') ? '\t' : ',';
-    const headers = lines[0].split(sep).map(h => h.trim().toLowerCase());
+    const sep = lines[0].includes('\t') ? '\t' : lines[0].includes(';') ? ';' : ',';
+    const unquote = c => c.trim().replace(/^["']|["']$/g, '').trim();
+    const headers = lines[0].split(sep).map(unquote);
+    const keys = headers.map(h => h.toLowerCase().replace(/\(.*?\)|\[.*?\]/g, '').replace(/[^a-z]/g, ''));
 
-    const find = (...keys) => {
-      for (const k of keys) {
-        const i = headers.findIndex(h => h.includes(k));
+    const find = (aliases, prefixes) => {
+      for (const alias of aliases) {
+        const i = keys.indexOf(alias);
         if (i >= 0) return i;
       }
-      return -1;
+      return keys.findIndex(k => prefixes.some(p => k.startsWith(p)));
     };
 
-    const mdCol  = find('md', 'depth', 'measured');
-    const incCol = find('inc', 'inclination', 'incl', 'dip');
-    const aziCol = find('azi', 'azimuth', 'az', 'azim');
+    const mdCol = find(
+      ['md', 'measureddepth', 'measdepth', 'depthmd', 'mdm', 'mdft', 'depth', 'dept', 'depthm', 'depthft'],
+      ['measureddepth', 'measdepth']);
+    const incCol = find(
+      ['inc', 'incl', 'inclination', 'incdeg', 'incldeg', 'deviation', 'devi', 'dev'],
+      ['incl']);
+    const aziCol = find(
+      ['azi', 'azimuth', 'az', 'azim', 'azideg', 'azdeg', 'hazi', 'gridazimuth', 'direction'],
+      ['azim']);
 
     if (mdCol < 0 || incCol < 0 || aziCol < 0) {
       throw new Error(`Could not detect MD/INC/AZI columns. Found headers: ${headers.join(', ')}`);
     }
 
+    const toNumber = c => {
+      let v = unquote(c ?? '');
+      if (sep !== ',') v = v.replace(',', '.');
+      return v === '' ? NaN : Number(v);
+    };
     const stations = [];
     for (let i = 1; i < lines.length; i++) {
-      const cols = lines[i].split(sep).map(c => c.trim().replace(/^["']|["']$/g, ''));
-      const md  = parseFloat(cols[mdCol]);
-      const inc = parseFloat(cols[incCol]);
-      const azi = parseFloat(cols[aziCol]);
-      if (!isNaN(md) && !isNaN(inc) && !isNaN(azi)) {
-        stations.push({ md, inc, azi });
-      }
+      const cols = lines[i].split(sep);
+      const [md, inc, azi] = [mdCol, incCol, aziCol].map(c => toNumber(cols[c]));
+      const found = [md, inc, azi].filter(Number.isFinite).length;
+      if (found === 0) continue;
+      if (found < 3) throw new Error(`CSV line ${i + 1}: MD, INC or AZI is blank or not a number`);
+      stations.push({ md, inc, azi });
     }
+    if (stations.length === 0) throw new Error('CSV has no data rows');
 
     const s = new Survey(options);
     s.setStations(stations);
@@ -215,10 +240,17 @@ export class Survey {
    * @returns {Survey}
    */
   static fromJSON(data, options = {}) {
-    const opts = Array.isArray(data)
-      ? options
-      : { name: data.name, vsAzimuth: data.vsAzimuth, origin: data.origin, ...options };
-    const stations = Array.isArray(data) ? data : data.stations;
+    const stations = Array.isArray(data) ? data : data?.stations;
+    if (!Array.isArray(stations)) throw new Error('Survey.fromJSON: no stations array found');
+    let opts = options;
+    if (!Array.isArray(data)) {
+      // welltraj 1.x wrote an all-zero origin by default. For a survey starting below
+      // MD 0 that is not a real position, so it is ignored.
+      const o = data.origin;
+      const placeholder = !data.welltraj && o && !o.tvd && !o.north && !o.east &&
+        Number(stations[0]?.md) > 0;
+      opts = { name: data.name, vsAzimuth: data.vsAzimuth, origin: placeholder ? undefined : o, ...options };
+    }
     const s = new Survey(opts);
     s.setStations(stations);
     return s;

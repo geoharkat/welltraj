@@ -15,7 +15,10 @@
  * @property {number} horizontal  - Horizontal C-to-C distance
  * @property {import('../core/MinCurvature.js').SurveyResult} plan   - Interpolated plan point
  * @property {import('../core/MinCurvature.js').SurveyResult} actual - Actual survey station
+ * @property {boolean} extrapolated - The plan does not cover this depth and was projected
  */
+
+import { prepareTrajectory, closestOnTrajectory } from '../core/Closest.js';
 
 const D2R = Math.PI / 180;
 
@@ -74,35 +77,22 @@ export function comparePoints(actual, plan) {
     ctc,
     horizontal,
     plan,
-    actual
+    actual,
+    extrapolated: Boolean(plan.extrapolated)
   };
 }
 
 /**
- * Find the closest point on the plan trajectory to a given 3D position.
+ * Find the closest point on the plan trajectory (anywhere along it, not only at
+ * stations) to a given 3D position.
  * @param {import('../core/Survey.js').Survey} planSurvey
  * @param {{ north:number, east:number, tvd:number }} point
  * @returns {{ md:number, distance:number, point: import('../core/MinCurvature.js').SurveyResult }}
  */
 export function closestPlanPoint(planSurvey, point) {
   const planResults = planSurvey.getAll();
-  let minDist = Infinity;
-  let closestMD = planResults[0]?.md ?? 0;
-  let closestPt = planResults[0];
-
-  for (const r of planResults) {
-    const dn = point.north - r.north;
-    const de = point.east  - r.east;
-    const dv = point.tvd   - r.tvd;
-    const d  = Math.sqrt(dn * dn + de * de + dv * dv);
-    if (d < minDist) {
-      minDist = d;
-      closestMD = r.md;
-      closestPt = r;
-    }
-  }
-
-  return { md: closestMD, distance: minDist, point: closestPt };
+  if (planResults.length === 0) return { md: 0, distance: Infinity, point: undefined };
+  return closestOnTrajectory(prepareTrajectory(planResults), point);
 }
 
 /**

@@ -14,8 +14,9 @@
  */
 
 import { Survey } from '../core/Survey.js';
+import { dogleg, tangent, slerp, orientation, normalizeAzimuth } from '../core/MinCurvature.js';
 
-const D2R = Math.PI / 180;
+const VERTICAL = 1e-6;   // inclination (°) below which the azimuth has no effect
 
 export class SegmentBuilder {
   /**
@@ -25,57 +26,77 @@ export class SegmentBuilder {
    * @param {number} [options.startMD=0]  - Starting MD
    */
   constructor(options = {}) {
-    this._azimuth = options.azimuth ?? 0;
-    this._mdStep  = options.mdStep  ?? 10;
+    this._mdStep = options.mdStep ?? 10;
+    if (!(this._mdStep > 0)) throw new Error('SegmentBuilder: mdStep must be greater than 0');
     this._stations = [];
     this._currentMD  = options.startMD ?? 0;
     this._currentInc = 0;
-    this._currentAzi = this._azimuth;
+    this._currentAzi = normalizeAzimuth(options.azimuth ?? 0);
 
     // Seed first station
-    this._push(this._currentMD, 0, this._azimuth);
+    this._push(this._currentMD, 0, this._currentAzi);
   }
 
   // ───────────────── Segment methods ─────────────────
 
   /**
-   * Drill vertically downward (inc = 0) for `length` MD units.
+   * Drill vertically for `length` MD units. The well must already be vertical.
    * @param {number} length - MD distance
    * @returns {SegmentBuilder}
    */
   vertical(length) {
-    if (this._currentInc !== 0) {
-      // Close any prior inclination to 0 — not physical without a drop segment.
-      // Warn but allow; user should chain .drop() first if needed.
+    if (this._currentInc > VERTICAL) {
+      throw new Error(`SegmentBuilder.vertical: the well is at ${this._currentInc}°; use drop(0, rate) first`);
     }
-    const endMD = this._currentMD + length;
-    this._interpolate(endMD, 0, this._currentAzi);
-    return this;
+    return this.hold(length);
   }
 
   /**
-   * Build inclination from current angle to `targetInc` at `buildRate` (°/30m).
+   * Curve from the current orientation to `targetInc` (and `azimuth`, if given) along one
+   * circular arc whose dogleg severity equals `buildRate`. From vertical, the new azimuth
+   * applies from the kick-off point.
    * @param {number} targetInc  - Final inclination (°)
-   * @param {number} buildRate  - Build rate (°/30m)
-   * @param {number} [azimuth]  - Optional azimuth override
+   * @param {number} buildRate  - Dogleg severity of the arc (°/30 units)
+   * @param {number} [azimuth]  - Final azimuth (°)
    * @returns {SegmentBuilder}
    */
   build(targetInc, buildRate, azimuth) {
-    if (buildRate <= 0) throw new Error('SegmentBuilder.build: buildRate must be > 0');
-    const azi = azimuth ?? this._currentAzi;
-    const deltaInc = targetInc - this._currentInc;
-    if (Math.abs(deltaInc) < 0.001) return this;
-    const mdLength = Math.abs(deltaInc) / buildRate * 30;
-    const endMD = this._currentMD + mdLength;
-    this._interpolate(endMD, targetInc, azi);
+    if (!(buildRate > 0)) throw new Error('SegmentBuilder.build: buildRate must be > 0');
+    if (!(targetInc >= 0 && targetInc <= 180)) {
+      throw new Error('SegmentBuilder.build: targetInc must be within 0–180°');
+    }
+    const azi = azimuth === undefined ? this._currentAzi : normalizeAzimuth(azimuth);
+
+    if (this._currentInc <= VERTICAL) {
+      // A vertical station may take any azimuth without moving the path
+      this._currentAzi = azi;
+      this._stations[this._stations.length - 1].azi = azi;
+    }
+
+    const angle = dogleg(this._currentInc, this._currentAzi, targetInc, azi);
+    if (angle > 179) throw new Error('SegmentBuilder.build: the change of direction is too close to 180°');
+    if (angle >= 0.001) {
+      const start = this._currentMD;
+      const length = angle / buildRate * 30;
+      const t1 = tangent(this._currentInc, this._currentAzi), t2 = tangent(targetInc, azi);
+      const steps = Math.ceil(length / this._mdStep - 1e-9);
+      for (let i = 1; i < steps; i++) {
+        const o = orientation(slerp(t1, t2, i / steps), azi);
+        this._push(start + length * i / steps, o.inc, o.azi);
+      }
+      this._push(start + length, targetInc, azi);
+      this._currentMD = start + length;
+    }
+    this._currentInc = targetInc;
+    this._currentAzi = azi;
     return this;
   }
 
   /**
-   * Drop inclination from current angle to `targetInc` at `dropRate` (°/30m).
+   * Drop inclination from current angle to `targetInc` at `dropRate` (°/30 units).
    * Syntactic alias for build() with a decreasing inclination.
    * @param {number} targetInc  - Final inclination (°)
-   * @param {number} dropRate   - Drop rate (°/30m, positive value)
+   * @param {number} dropRate   - Drop rate (°/30 units, positive value)
    * @param {number} [azimuth]
    * @returns {SegmentBuilder}
    */
@@ -89,33 +110,38 @@ export class SegmentBuilder {
    * @returns {SegmentBuilder}
    */
   hold(length) {
-    const endMD = this._currentMD + length;
-    this._interpolate(endMD, this._currentInc, this._currentAzi);
+    if (!(length >= 0)) throw new Error('SegmentBuilder: segment length must be 0 or more');
+    if (length === 0) return this;
+    const start = this._currentMD;
+    const steps = Math.ceil(length / this._mdStep - 1e-9);
+    for (let i = 1; i <= steps; i++) {
+      this._push(start + length * i / steps, this._currentInc, this._currentAzi);
+    }
+    this._currentMD = start + length;
     return this;
   }
 
   /**
-   * Turn azimuth from current to `targetAzi` while holding inclination.
+   * Turn azimuth from current to `targetAzi` (shortest way) while holding inclination.
+   * `turnRate` is the rate of azimuth change; the dogleg severity is lower, by roughly
+   * a factor sin(inclination).
    * @param {number} targetAzi  - Final azimuth (°)
-   * @param {number} turnRate   - Turn rate (°/30m)
+   * @param {number} turnRate   - Azimuth change (°/30 units)
    * @returns {SegmentBuilder}
    */
   turn(targetAzi, turnRate) {
-    if (turnRate <= 0) throw new Error('SegmentBuilder.turn: turnRate must be > 0');
-    const deltaAzi = _aziDelta(this._currentAzi, targetAzi);
-    const mdLength = Math.abs(deltaAzi) / turnRate * 30;
-    const endMD = this._currentMD + mdLength;
-
-    let md = this._currentMD + this._mdStep;
-    while (md < endMD) {
-      const t = (md - this._currentMD) / mdLength;
-      const azi = (this._currentAzi + t * deltaAzi + 360) % 360;
-      this._push(md, this._currentInc, azi);
-      md += this._mdStep;
+    if (!(turnRate > 0)) throw new Error('SegmentBuilder.turn: turnRate must be > 0');
+    const delta = _aziDelta(this._currentAzi, targetAzi);
+    if (Math.abs(delta) < 0.001) return this;
+    const start = this._currentMD;
+    const from = this._currentAzi;
+    const length = Math.abs(delta) / turnRate * 30;
+    const steps = Math.ceil(length / this._mdStep - 1e-9);
+    for (let i = 1; i <= steps; i++) {
+      this._push(start + length * i / steps, this._currentInc, from + delta * i / steps);
     }
-    this._push(endMD, this._currentInc, targetAzi);
-    this._currentMD  = endMD;
-    this._currentAzi = targetAzi;
+    this._currentMD  = start + length;
+    this._currentAzi = normalizeAzimuth(targetAzi);
     return this;
   }
 
@@ -127,11 +153,11 @@ export class SegmentBuilder {
    * @returns {SegmentBuilder}
    */
   station(md, inc, azi) {
-    if (md <= this._currentMD) throw new Error('SegmentBuilder.station: MD must be increasing');
+    if (!(md > this._currentMD)) throw new Error('SegmentBuilder.station: MD must be increasing');
     this._push(md, inc, azi);
     this._currentMD  = md;
     this._currentInc = inc;
-    this._currentAzi = (azi + 360) % 360;
+    this._currentAzi = normalizeAzimuth(azi);
     return this;
   }
 
@@ -142,7 +168,7 @@ export class SegmentBuilder {
    * @returns {Array<{md:number, inc:number, azi:number}>}
    */
   getStations() {
-    return [...this._stations];
+    return this._stations.map(s => ({ ...s }));
   }
 
   /**
@@ -159,36 +185,11 @@ export class SegmentBuilder {
   // ───────────────── Internal ─────────────────
 
   _push(md, inc, azi) {
-    this._stations.push({ md, inc: +inc.toFixed(6), azi: ((+azi) + 360) % 360 });
-  }
-
-  /** Generate interpolated stations from current position to [endMD, endInc, endAzi]. */
-  _interpolate(endMD, endInc, endAzi) {
-    const startMD  = this._currentMD;
-    const startInc = this._currentInc;
-    const startAzi = this._currentAzi;
-    const length   = endMD - startMD;
-
-    if (length <= 0) return;
-
-    const steps = Math.ceil(length / this._mdStep);
-    const actualStep = length / steps;
-
-    for (let i = 1; i <= steps; i++) {
-      const t = i / steps;
-      const md  = startMD + i * actualStep;
-      const inc = startInc + t * (endInc - startInc);
-      const azi = (startAzi + t * _aziDelta(startAzi, endAzi) + 360) % 360;
-      this._push(md, inc, azi);
-    }
-
-    this._currentMD  = endMD;
-    this._currentInc = endInc;
-    this._currentAzi = (endAzi + 360) % 360;
+    this._stations.push({ md, inc, azi: normalizeAzimuth(azi) });
   }
 }
 
 /** Shortest-arc azimuth delta (signed, -180 to +180). */
 function _aziDelta(from, to) {
-  return ((to - from + 540) % 360) - 180;
+  return ((((to - from + 180) % 360) + 360) % 360) - 180;
 }

@@ -1,5 +1,5 @@
 /**
- * Example 03 — Anti-collision analysis
+ * Example 03 — Anti-collision screening
  * Run: node examples/03-anti-collision.js
  */
 
@@ -15,14 +15,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const raw = JSON.parse(readFileSync(join(__dirname, '../data/example-well.json'), 'utf8'));
 const designWell = Survey.fromJSON(raw);
 
-// Simulate an offset well (slightly shifted position, same profile)
-const offsetStations = raw.stations.map(s => ({
-  md:  s.md,
-  inc: s.inc,
-  azi: s.azi + 5  // 5° azimuth offset
-}));
-const offsetWell = new Survey({ name: 'OFFSET-01', vsAzimuth: raw.vsAzimuth });
-offsetWell.setStations(offsetStations);
+// Simulated offset: wellhead 57 m to the north-west, drilled 5° further east so the paths converge
+const offsetWell = new Survey({
+  name: 'OFFSET-01',
+  origin: { north: 40, east: -40 }          // surface position, same frame as the design well
+});
+offsetWell.setStations(raw.stations.map(s => ({ md: s.md, inc: s.inc, azi: s.azi + 5 })));
 
 const offsetWells = [{
   name:    'OFFSET-01',
@@ -30,32 +28,32 @@ const offsetWells = [{
   radius:  0.15
 }];
 
-// ── Run anti-collision scan ───────────────────────────────────────────────────
-console.log('\n=== Anti-Collision Scan ===\n');
-const records = scanAntiCollision(designWell, offsetWells);
+const options = { designRadius: 0.15, k: 1, warningSF: 1.5, criticalSF: 1 };
 
-// Print closest approach at every 500m MD
-const sampled = records.filter(r => r.designMD % 500 === 0);
-console.log('MD (design) | MD (offset) | Distance (m) | SF');
-console.log('-'.repeat(52));
-for (const r of sampled) {
+// ── Run the scan ──────────────────────────────────────────────────────────────
+console.log('\n=== Anti-Collision Screening ===\n');
+const records = scanAntiCollision(designWell, offsetWells, options);
+
+// Print the closest approach at every 500 m of design MD
+console.log('MD (design) | MD (offset) | Distance (m) |      SF | Status');
+console.log('-'.repeat(62));
+for (const r of records.filter(r => r.designMD % 500 === 0)) {
   console.log(
-    `${String(r.designMD).padStart(11)} | ${String(r.offsetMD).padStart(11)} | ` +
-    `${r.distance.toFixed(2).padStart(12)} | ${r.sf.toFixed(3)}`
+    `${r.designMD.toFixed(0).padStart(11)} | ${r.offsetMD.toFixed(0).padStart(11)} | ` +
+    `${r.distance.toFixed(2).padStart(12)} | ${r.sf.toFixed(3).padStart(7)} | ${r.status}`
   );
 }
 
 // ── Minimum SF ────────────────────────────────────────────────────────────────
-const { sf, record } = minSeparationFactor(designWell, offsetWells);
-console.log(`\nMinimum separation factor: ${sf.toFixed(3)} at design MD ${record.designMD}`);
-console.log(sf >= 1.5 ? 'Status: SAFE (SF ≥ 1.5)' : 'Status: WARNING (SF < 1.5)');
+const { sf, record } = minSeparationFactor(designWell, offsetWells, options);
+console.log(`\nMinimum separation factor: ${sf.toFixed(3)} (${record.status})`);
+console.log(`  design MD ${record.designMD.toFixed(1)}, offset MD ${record.offsetMD.toFixed(1)}, ` +
+  `distance ${record.distance.toFixed(2)} m`);
+if (record.atOffsetEnd) console.log('  Closest point is at the end of the offset survey.');
 
-// ── ISCWSA uncertainty radius ─────────────────────────────────────────────────
-console.log('\n=== ISCWSA Uncertainty Radius at selected MDs ===\n');
-const checkMDs = [500, 1000, 2000, 3000, 4000, 5000];
-for (const md of checkMDs) {
-  const pt = designWell.atMD(md);
-  if (!pt) continue;
-  const r = uncertaintyRadius(pt);
-  console.log(`  MD ${md}: uncertainty radius = ${r.toFixed(2)} m`);
+// ── Uncertainty radius ────────────────────────────────────────────────────────
+console.log('\n=== Simplified uncertainty radius (not ISCWSA) ===\n');
+for (const md of [500, 1000, 2000, 3000, 4000, 5000]) {
+  if (md > designWell.get(-1).md) break;
+  console.log(`  MD ${md}: ${uncertaintyRadius(designWell.atMD(md)).toFixed(2)} m`);
 }
